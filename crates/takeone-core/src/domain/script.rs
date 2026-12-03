@@ -5,7 +5,9 @@ use std::sync::OnceLock;
 
 use super::error::{CoreError, CoreResult};
 use super::models::DEFAULT_SPEAKER_NAME;
-use super::pronunciation::{PronunciationConfig, PronunciationNormalizer};
+use super::pronunciation::{
+    EffectivePronunciationConfig, PronunciationConfig, PronunciationNormalizer,
+};
 
 pub fn validate_speaker_name(raw: &str) -> CoreResult<String> {
     let trimmed = raw.trim();
@@ -132,6 +134,15 @@ impl ScriptParser {
         default_speaker: &str,
         pronunciation: &PronunciationConfig,
     ) -> ParsedScript {
+        let effective = EffectivePronunciationConfig::from(pronunciation);
+        Self::parse_effective(markdown, default_speaker, &effective)
+    }
+
+    pub fn parse_effective(
+        markdown: &str,
+        default_speaker: &str,
+        pronunciation: &EffectivePronunciationConfig,
+    ) -> ParsedScript {
         let mut segments = Vec::new();
         let mut warnings = Vec::new();
         let mut current_section: Option<String> = None;
@@ -175,7 +186,7 @@ impl ScriptParser {
                 return;
             }
 
-            let analysis = PronunciationNormalizer::analyze(&spoken_text, pronunciation);
+            let analysis = PronunciationNormalizer::analyze_effective(&spoken_text, pronunciation);
             let index = segments.len();
             let id = format!("seg-{:03}", index + 1);
             let fingerprint = Self::compute_fingerprint(

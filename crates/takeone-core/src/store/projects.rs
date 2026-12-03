@@ -10,10 +10,11 @@ use std::time::UNIX_EPOCH;
 use crate::domain::{
     compute_synthesis_fingerprint, slug_id, validate_speaker_name, AlignedWord, CastAssignment,
     CoreError, CoreResult, ExportSegmentTimelineInput, MasteringConfig, ProjectConfig,
-    ProjectManifest, PronunciationAnalysis, PronunciationConfig, PronunciationNormalizer,
-    PronunciationSpan, QualityChecker, ScriptMarkdownRebuilder, ScriptParseWarning, ScriptParser,
-    ScriptSegment, ScriptSegmentDraft, SegmentDirectives, SegmentManifestEntry, SegmentSyncState,
-    StemExportMode, SubtitleExporter, TakeRecord, TakeSource, VoiceProfile, VoiceSource,
+    ProjectManifest, ProjectPronunciationConfig, PronunciationAnalysis, PronunciationAutoRules,
+    PronunciationConfig, PronunciationEntry, PronunciationNormalizer, PronunciationSpan,
+    QualityChecker, ScriptMarkdownRebuilder, ScriptParseWarning, ScriptParser, ScriptSegment,
+    ScriptSegmentDraft, SegmentDirectives, SegmentManifestEntry, SegmentSyncState, StemExportMode,
+    SubtitleExporter, TakeOneSettings, TakeRecord, TakeSource, VoiceProfile, VoiceSource,
     DEFAULT_SPEAKER_NAME,
 };
 use crate::engine::{AlignRequest, AudioInferenceClient, TtsRequest, TtsVoiceMode};
@@ -108,6 +109,13 @@ pub struct VoiceAuditionResult {
     pub duration_ms: i32,
     pub waveform_peaks: Vec<f32>,
     pub seed: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromotePronunciationResult {
+    pub settings: TakeOneSettings,
+    pub snapshot: WorkbenchSnapshot,
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +245,7 @@ impl ProjectStore {
             cast,
             default_pause_ms: 300,
             mastering: MasteringConfig::default(),
+            pronunciation: ProjectPronunciationConfig::default(),
             created_at: now,
             updated_at: now,
         };
@@ -335,8 +344,10 @@ impl ProjectStore {
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.load_config(project_dir)?;
+        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let raw_script = self.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
+        let parsed =
+            ScriptParser::parse_effective(&raw_script, &config.default_speaker, &effective_pron);
         let manifest = self.load_manifest(project_dir, &config.id)?;
         let voices_by_id = self.load_voices_map();
 
@@ -401,7 +412,8 @@ impl ProjectStore {
             }
 
             let speaker_color_index = stable_color_index(&seg.speaker);
-            let analysis = PronunciationNormalizer::analyze(&seg.spoken_text, pronunciation);
+            let analysis =
+                PronunciationNormalizer::analyze_effective(&seg.spoken_text, &effective_pron);
             let resolved_voice_id = resolved.as_ref().map(|r| r.voice.id.clone());
             let effective_speed = resolved.as_ref().map(|r| r.effective_speed);
             let resolved_voice_is_cloned = resolved
@@ -463,8 +475,10 @@ impl ProjectStore {
         voices_by_id: &BTreeMap<String, VoiceProfile>,
     ) -> CoreResult<ProjectSummary> {
         let config = self.load_config(dir)?;
+        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let raw_script = self.load_script(dir)?;
-        let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
+        let parsed =
+            ScriptParser::parse_effective(&raw_script, &config.default_speaker, &effective_pron);
         let manifest = self.load_manifest(dir, &config.id)?;
         let map: BTreeMap<&str, &SegmentManifestEntry> = manifest
             .segments
@@ -547,13 +561,14 @@ impl ProjectOrchestrator {
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.project_store.load_config(project_dir)?;
+        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let resolved_speaker = if speaker.trim().is_empty() {
             config.default_speaker.clone()
         } else {
             validate_speaker_name(&speaker)?
         };
         let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw, &config.default_speaker, pronunciation);
+        let parsed = ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
         let mut found = false;
         let drafts: Vec<ScriptSegmentDraft> = parsed
             .segments
@@ -593,13 +608,14 @@ impl ProjectOrchestrator {
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.project_store.load_config(project_dir)?;
+        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let resolved_speaker = if speaker.trim().is_empty() {
             config.default_speaker.clone()
         } else {
             validate_speaker_name(&speaker)?
         };
         let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw, &config.default_speaker, pronunciation);
+        let parsed = ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
         let last_section = parsed.segments.last().and_then(|s| s.section_title.clone());
         let mut drafts: Vec<ScriptSegmentDraft> = parsed
             .segments
@@ -629,8 +645,9 @@ impl ProjectOrchestrator {
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.project_store.load_config(project_dir)?;
+        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw, &config.default_speaker, pronunciation);
+        let parsed = ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
         let drafts: Vec<ScriptSegmentDraft> = parsed
             .segments
             .into_iter()
@@ -656,8 +673,9 @@ impl ProjectOrchestrator {
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.project_store.load_config(project_dir)?;
+        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw, &config.default_speaker, pronunciation);
+        let parsed = ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
         let seg = parsed
             .segments
             .iter()
@@ -675,6 +693,71 @@ impl ProjectOrchestrator {
         )
     }
 
+    pub fn apply_inline_override_range(
+        &self,
+        project_dir: &Path,
+        segment_id: &str,
+        display_char_start: usize,
+        display_char_end: usize,
+        new_spoken: &str,
+        global_pronunciation: &PronunciationConfig,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        {
+            let _lock = ExclusiveFileLock::acquire_sync(
+                &project_dir.join(".project.lock"),
+                Duration::from_secs(10),
+            )?;
+            let config = self.project_store.load_config(project_dir)?;
+            let effective_pron = global_pronunciation.resolve_with_project(&config.pronunciation);
+            let raw = self.project_store.load_script(project_dir)?;
+            let parsed =
+                ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
+
+            let mut found = false;
+            let mut updated_drafts = Vec::with_capacity(parsed.segments.len());
+            for seg in parsed.segments {
+                if seg.id == segment_id {
+                    found = true;
+                    let analysis = PronunciationNormalizer::analyze_effective(
+                        &seg.spoken_text,
+                        &effective_pron,
+                    );
+                    let updated_text = PronunciationNormalizer::applying_inline_override_range(
+                        &seg.spoken_text,
+                        &analysis,
+                        display_char_start,
+                        display_char_end,
+                        new_spoken,
+                    )
+                    .ok_or_else(|| CoreError::Validation {
+                        field: "selection".into(),
+                        detail: "选区范围或读法无效".into(),
+                    })?;
+                    updated_drafts.push(ScriptSegmentDraft {
+                        section_title: seg.section_title,
+                        speaker: seg.speaker,
+                        spoken_text: updated_text,
+                        directives: seg.directives,
+                    });
+                } else {
+                    updated_drafts.push(ScriptSegmentDraft {
+                        section_title: seg.section_title,
+                        speaker: seg.speaker,
+                        spoken_text: seg.spoken_text,
+                        directives: seg.directives,
+                    });
+                }
+            }
+            if !found {
+                return Err(CoreError::SegmentNotFound(segment_id.to_string()));
+            }
+            let rebuilt = ScriptMarkdownRebuilder::rebuild(&updated_drafts);
+            self.project_store.save_script(&rebuilt, project_dir)?;
+        }
+        self.project_store
+            .load_snapshot(project_dir, global_pronunciation)
+    }
+
     pub fn remove_inline_override(
         &self,
         project_dir: &Path,
@@ -683,8 +766,9 @@ impl ProjectOrchestrator {
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.project_store.load_config(project_dir)?;
+        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw, &config.default_speaker, pronunciation);
+        let parsed = ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
         let seg = parsed
             .segments
             .iter()
@@ -699,6 +783,171 @@ impl ProjectOrchestrator {
             seg.directives.clone(),
             pronunciation,
         )
+    }
+
+    pub fn add_project_pronunciation_entry(
+        &self,
+        project_dir: &Path,
+        term: String,
+        spoken: String,
+        note: Option<String>,
+        global_pronunciation: &PronunciationConfig,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        let clean_term = term.trim().to_string();
+        let clean_spoken = spoken.trim().to_string();
+        if clean_term.is_empty() || clean_spoken.is_empty() {
+            return Err(CoreError::Validation {
+                field: "pronunciation".into(),
+                detail: "原文与读法均不能为空".into(),
+            });
+        }
+        let clean_note = note
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+
+        {
+            let _lock = ExclusiveFileLock::acquire_sync(
+                &project_dir.join(".project.lock"),
+                Duration::from_secs(10),
+            )?;
+            let mut config = self.project_store.load_config(project_dir)?;
+            if let Some(existing) = config
+                .pronunciation
+                .entries
+                .iter_mut()
+                .find(|e| e.term.trim() == clean_term)
+            {
+                existing.term = clean_term;
+                existing.spoken = clean_spoken;
+                existing.note = clean_note;
+            } else {
+                config.pronunciation.entries.push(PronunciationEntry::new(
+                    clean_term,
+                    clean_spoken,
+                    clean_note,
+                ));
+            }
+            config.updated_at = Utc::now();
+            atomic_write_json(&project_dir.join("project.json"), &config)?;
+        }
+
+        self.project_store
+            .load_snapshot(project_dir, global_pronunciation)
+    }
+
+    pub fn delete_project_pronunciation_entry(
+        &self,
+        project_dir: &Path,
+        entry_id: &str,
+        global_pronunciation: &PronunciationConfig,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        {
+            let _lock = ExclusiveFileLock::acquire_sync(
+                &project_dir.join(".project.lock"),
+                Duration::from_secs(10),
+            )?;
+            let mut config = self.project_store.load_config(project_dir)?;
+            config.pronunciation.entries.retain(|e| e.id != entry_id);
+            config.updated_at = Utc::now();
+            atomic_write_json(&project_dir.join("project.json"), &config)?;
+        }
+
+        self.project_store
+            .load_snapshot(project_dir, global_pronunciation)
+    }
+
+    pub fn update_project_pronunciation_rules(
+        &self,
+        project_dir: &Path,
+        auto_rules_override: Option<PronunciationAutoRules>,
+        global_pronunciation: &PronunciationConfig,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        {
+            let _lock = ExclusiveFileLock::acquire_sync(
+                &project_dir.join(".project.lock"),
+                Duration::from_secs(10),
+            )?;
+            let mut config = self.project_store.load_config(project_dir)?;
+            config.pronunciation.auto_rules_override = auto_rules_override;
+            config.updated_at = Utc::now();
+            atomic_write_json(&project_dir.join("project.json"), &config)?;
+        }
+
+        self.project_store
+            .load_snapshot(project_dir, global_pronunciation)
+    }
+
+    pub fn promote_project_pronunciation_entry(
+        &self,
+        project_dir: &Path,
+        entry_id: &str,
+    ) -> CoreResult<PromotePronunciationResult> {
+        let settings = {
+            let _project_lock = ExclusiveFileLock::acquire_sync(
+                &project_dir.join(".project.lock"),
+                Duration::from_secs(10),
+            )?;
+            let mut config = self.project_store.load_config(project_dir)?;
+            let pos = config
+                .pronunciation
+                .entries
+                .iter()
+                .position(|e| e.id == entry_id)
+                .ok_or_else(|| CoreError::Validation {
+                    field: "entryId".into(),
+                    detail: format!("项目词典词条 {} 不存在", entry_id),
+                })?;
+            let entry = config.pronunciation.entries.remove(pos);
+
+            // Persist settings.json before removing from project.json so a write failure cannot drop the entry.
+            let settings = {
+                let settings_lock_path = self
+                    .paths
+                    .settings_file
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(".settings.lock");
+                let _settings_lock = ExclusiveFileLock::acquire_sync(
+                    &settings_lock_path,
+                    Duration::from_secs(10),
+                )?;
+                let mut settings = TakeOnePaths::load_settings(&self.paths.settings_file);
+                let clean_term = entry.term.trim().to_string();
+                let clean_spoken = entry.spoken.trim().to_string();
+                let clean_note = entry
+                    .note
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty());
+                if let Some(existing) = settings
+                    .pronunciation
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.term.trim() == clean_term)
+                {
+                    existing.term = clean_term;
+                    existing.spoken = clean_spoken;
+                    existing.note = clean_note;
+                } else {
+                    settings.pronunciation.entries.push(PronunciationEntry {
+                        id: entry.id,
+                        term: clean_term,
+                        spoken: clean_spoken,
+                        note: clean_note,
+                    });
+                }
+                atomic_write_json(&self.paths.settings_file, &settings)?;
+                settings
+            };
+
+            config.updated_at = Utc::now();
+            atomic_write_json(&project_dir.join("project.json"), &config)?;
+            settings
+        };
+
+        let snapshot = self
+            .project_store
+            .load_snapshot(project_dir, &settings.pronunciation)?;
+        Ok(PromotePronunciationResult { settings, snapshot })
     }
 
     pub fn upsert_cast_assignment(
@@ -779,8 +1028,13 @@ impl ProjectOrchestrator {
                 Duration::from_secs(10),
             )?;
             let mut config = self.project_store.load_config(project_dir)?;
+            let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
             let raw_script = self.project_store.load_script(project_dir)?;
-            let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
+            let parsed = ScriptParser::parse_effective(
+                &raw_script,
+                &config.default_speaker,
+                &effective_pron,
+            );
 
             if config.cast.contains_key(&clean_new)
                 || parsed.segments.iter().any(|s| s.speaker == clean_new)
@@ -865,8 +1119,13 @@ impl ProjectOrchestrator {
                     detail: "默认角色不可删除".into(),
                 });
             }
+            let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
             let raw_script = self.project_store.load_script(project_dir)?;
-            let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
+            let parsed = ScriptParser::parse_effective(
+                &raw_script,
+                &config.default_speaker,
+                &effective_pron,
+            );
             if parsed.segments.iter().any(|s| s.speaker == clean_speaker) {
                 return Err(CoreError::Validation {
                     field: "speaker".into(),
@@ -962,8 +1221,10 @@ impl ProjectOrchestrator {
         force_retake: bool,
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.project_store.load_config(project_dir)?;
+        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let raw_script = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
+        let parsed =
+            ScriptParser::parse_effective(&raw_script, &config.default_speaker, &effective_pron);
         let mut manifest = self.project_store.load_manifest(project_dir, &config.id)?;
         let voices_by_id: BTreeMap<String, VoiceProfile> = self
             .voice_store
@@ -1230,8 +1491,10 @@ impl ProjectOrchestrator {
             self.project_store.save_config(&config, project_dir)?;
         }
 
+        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let raw_script = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
+        let parsed =
+            ScriptParser::parse_effective(&raw_script, &config.default_speaker, &effective_pron);
         let manifest = self.project_store.load_manifest(project_dir, &config.id)?;
         let map: BTreeMap<&str, &SegmentManifestEntry> = manifest
             .segments
@@ -2394,5 +2657,151 @@ mod tests {
                 "align:Japanese:日文一".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn project_pronunciation_crud_override_promote_and_range_inline_override() {
+        let dir = tempdir().unwrap();
+        let paths = TakeOnePaths::isolated(dir.path());
+        paths.ensure_directories().unwrap();
+
+        let voice_store = VoiceBankStore::new(paths.clone());
+        let serena = voice_store
+            .add_preset("serena".into(), "Serena".into(), CustomVoiceId::Serena, None)
+            .unwrap();
+
+        let mut initial_settings = TakeOneSettings::default();
+        initial_settings
+            .pronunciation
+            .entries
+            .push(PronunciationEntry::new("Qwen3", "旧千问三", Some("全局".into())));
+        TakeOnePaths::save_settings(&initial_settings, &paths.settings_file).unwrap();
+
+        let project_store = ProjectStore::new(paths.clone());
+        let (_, proj_dir) = project_store
+            .create_project(
+                "项目读音测试",
+                &serena.id,
+                Some("[@旁白] 这是一个重要问题，实测 Qwen3 与 3.14 版本。"),
+                None,
+            )
+            .unwrap();
+
+        let orch = ProjectOrchestrator::new(paths.clone());
+        let global_pron = initial_settings.pronunciation.clone();
+
+        let snap1 = orch
+            .add_project_pronunciation_entry(
+                &proj_dir,
+                " Qwen3 ".into(),
+                "通义千问".into(),
+                Some("初版".into()),
+                &global_pron,
+            )
+            .unwrap();
+        assert_eq!(snap1.config.pronunciation.entries.len(), 1);
+        let qwen_id = snap1.config.pronunciation.entries[0].id.clone();
+
+        let snap2 = orch
+            .add_project_pronunciation_entry(
+                &proj_dir,
+                "Qwen3".into(),
+                "通义千问三".into(),
+                Some("更新".into()),
+                &global_pron,
+            )
+            .unwrap();
+        assert_eq!(snap2.config.pronunciation.entries.len(), 1);
+        assert_eq!(snap2.config.pronunciation.entries[0].id, qwen_id);
+        assert_eq!(snap2.config.pronunciation.entries[0].spoken, "通义千问三");
+        assert!(snap2.cards[0].resolved_tts_text.contains("通义千问三"));
+        assert!(snap2.cards[0].resolved_tts_text.contains("三点一四"));
+        assert!(snap2.cards[0].pronunciation.spans.iter().any(|s| {
+            s.display == "Qwen3" && s.source == crate::domain::PronunciationSpanSource::ProjectDictionary
+        }));
+
+        let snap_no_dec = orch
+            .update_project_pronunciation_rules(
+                &proj_dir,
+                Some(PronunciationAutoRules {
+                    decimals: false,
+                    percentages: true,
+                    versions: true,
+                    years: true,
+                }),
+                &global_pron,
+            )
+            .unwrap();
+        assert!(snap_no_dec.cards[0].resolved_tts_text.contains("3.14"));
+        assert!(!snap_no_dec.cards[0].resolved_tts_text.contains("三点一四"));
+
+        let snap_extra = orch
+            .add_project_pronunciation_entry(
+                &proj_dir,
+                "TakeOne".into(),
+                "泰克万".into(),
+                None,
+                &global_pron,
+            )
+            .unwrap();
+        let takeone_id = snap_extra
+            .config
+            .pronunciation
+            .entries
+            .iter()
+            .find(|e| e.term == "TakeOne")
+            .unwrap()
+            .id
+            .clone();
+        let snap_after_del = orch
+            .delete_project_pronunciation_entry(&proj_dir, &takeone_id, &global_pron)
+            .unwrap();
+        assert_eq!(snap_after_del.config.pronunciation.entries.len(), 1);
+
+        let models = ResolvedModelSet {
+            base_tts: None,
+            custom_voice_tts: Some(ResolvedModel::new("qwen3_tts_custom", "qwen3_tts")),
+            voice_design_tts: None,
+            asr: None,
+            aligner: None,
+        };
+        let fake = FakeInference::new(false);
+        let rendered = orch
+            .render_project(&proj_dir, &fake, &models, &global_pron, None, false)
+            .await
+            .unwrap();
+        assert_eq!(rendered.cards[0].sync_state, SegmentSyncState::UpToDate);
+        let tts_before_promote = rendered.cards[0].resolved_tts_text.clone();
+
+        let promoted = orch
+            .promote_project_pronunciation_entry(&proj_dir, &qwen_id)
+            .unwrap();
+        assert!(promoted.snapshot.config.pronunciation.entries.is_empty());
+        assert_eq!(promoted.settings.pronunciation.entries.len(), 1);
+        assert_eq!(promoted.settings.pronunciation.entries[0].term, "Qwen3");
+        assert_eq!(promoted.settings.pronunciation.entries[0].spoken, "通义千问三");
+        assert_eq!(promoted.snapshot.cards[0].resolved_tts_text, tts_before_promote);
+        assert_eq!(promoted.snapshot.cards[0].sync_state, SegmentSyncState::UpToDate);
+        assert!(promoted.snapshot.cards[0].pronunciation.spans.iter().any(|s| {
+            s.display == "Qwen3" && s.source == crate::domain::PronunciationSpanSource::Dictionary
+        }));
+
+        let reloaded_settings = TakeOnePaths::load_settings(&paths.settings_file);
+        assert_eq!(reloaded_settings.pronunciation.entries.len(), 1);
+        assert_eq!(reloaded_settings.pronunciation.entries[0].spoken, "通义千问三");
+
+        let after_range = orch
+            .apply_inline_override_range(
+                &proj_dir,
+                "seg-001",
+                4,
+                5,
+                "虫",
+                &reloaded_settings.pronunciation,
+            )
+            .unwrap();
+        assert!(after_range.raw_script.contains("这是一个[重|虫]要问题"));
+        assert!(after_range.cards[0].resolved_tts_text.contains("这是一个虫要问题"));
+        assert_eq!(after_range.cards[0].sync_state, SegmentSyncState::Stale);
     }
 }

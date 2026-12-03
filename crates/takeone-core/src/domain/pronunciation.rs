@@ -91,6 +91,46 @@ impl PronunciationConfig {
             entries: Vec::new(),
         }
     }
+
+    pub fn resolve_with_project(
+        &self,
+        project: &ProjectPronunciationConfig,
+    ) -> EffectivePronunciationConfig {
+        EffectivePronunciationConfig {
+            auto_rules: project
+                .auto_rules_override
+                .clone()
+                .unwrap_or_else(|| self.auto_rules.clone()),
+            project_entries: project.entries.clone(),
+            global_entries: self.entries.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPronunciationConfig {
+    #[serde(default)]
+    pub auto_rules_override: Option<PronunciationAutoRules>,
+    #[serde(default)]
+    pub entries: Vec<PronunciationEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffectivePronunciationConfig {
+    pub auto_rules: PronunciationAutoRules,
+    pub project_entries: Vec<PronunciationEntry>,
+    pub global_entries: Vec<PronunciationEntry>,
+}
+
+impl From<&PronunciationConfig> for EffectivePronunciationConfig {
+    fn from(global: &PronunciationConfig) -> Self {
+        Self {
+            auto_rules: global.auto_rules.clone(),
+            project_entries: Vec::new(),
+            global_entries: global.entries.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +138,7 @@ impl PronunciationConfig {
 pub enum PronunciationSpanSource {
     Plain,
     InlineOverride,
+    ProjectDictionary,
     Dictionary,
     AutoRule,
 }
@@ -169,6 +210,14 @@ impl PronunciationNormalizer {
     }
 
     pub fn analyze(raw_text: &str, config: &PronunciationConfig) -> PronunciationAnalysis {
+        let effective = EffectivePronunciationConfig::from(config);
+        Self::analyze_effective(raw_text, &effective)
+    }
+
+    pub fn analyze_effective(
+        raw_text: &str,
+        config: &EffectivePronunciationConfig,
+    ) -> PronunciationAnalysis {
         let mut spans = Vec::new();
         let mut next_id = 0usize;
         let mut display_char_cursor = 0usize;
@@ -248,6 +297,76 @@ impl PronunciationNormalizer {
         out
     }
 
+    pub fn applying_inline_override_range(
+        raw_text: &str,
+        analysis: &PronunciationAnalysis,
+        display_char_start: usize,
+        display_char_end: usize,
+        new_spoken: &str,
+    ) -> Option<String> {
+        let clean_spoken = new_spoken.trim();
+        let total_display_chars = analysis.display_text.chars().count();
+        if clean_spoken.is_empty()
+            || clean_spoken.contains(']')
+            || display_char_start >= display_char_end
+            || display_char_end > total_display_chars
+        {
+            return None;
+        }
+
+        // Expand across any overlapped InlineOverride span so `[original|spoken]` is never nested or split.
+        let mut eff_start = display_char_start;
+        let mut eff_end = display_char_end;
+        for span in &analysis.spans {
+            if span.source == PronunciationSpanSource::InlineOverride
+                && span.display_char_end > eff_start
+                && span.display_char_start < eff_end
+            {
+                eff_start = eff_start.min(span.display_char_start);
+                eff_end = eff_end.max(span.display_char_end);
+            }
+        }
+
+        let start_span = analysis
+            .spans
+            .iter()
+            .find(|s| s.display_char_start <= eff_start && eff_start < s.display_char_end)?;
+        let end_span = analysis
+            .spans
+            .iter()
+            .find(|s| s.display_char_start < eff_end && eff_end <= s.display_char_end)?;
+
+        let raw_start = map_display_char_to_raw_byte(raw_text, start_span, eff_start, true)?;
+        let raw_end = map_display_char_to_raw_byte(raw_text, end_span, eff_end, false)?;
+        if raw_start >= raw_end
+            || raw_end > raw_text.len()
+            || !raw_text.is_char_boundary(raw_start)
+            || !raw_text.is_char_boundary(raw_end)
+        {
+            return None;
+        }
+
+        let selected_display: String = analysis
+            .display_text
+            .chars()
+            .skip(eff_start)
+            .take(eff_end - eff_start)
+            .collect();
+        if selected_display.is_empty()
+            || selected_display.contains(']')
+            || selected_display.contains('|')
+        {
+            return None;
+        }
+
+        let replacement = format!("[{}|{}]", selected_display, clean_spoken);
+        let mut out = String::with_capacity(raw_text.len() + replacement.len());
+        out.push_str(&raw_text[..raw_start]);
+        out.push_str(&replacement);
+        out.push_str(&raw_text[raw_end..]);
+        Some(out)
+    }
+
     pub fn removing_inline_override(raw_text: &str, span: &PronunciationSpan) -> String {
         if span.source != PronunciationSpanSource::InlineOverride
             || span.raw_byte_start > span.raw_byte_end
@@ -265,7 +384,7 @@ impl PronunciationNormalizer {
     fn emit_plain_with_rules(
         slice: &str,
         base_offset: usize,
-        config: &PronunciationConfig,
+        config: &EffectivePronunciationConfig,
         spans: &mut Vec<PronunciationSpan>,
         next_id: &mut usize,
         display_char_cursor: &mut usize,
@@ -281,15 +400,34 @@ impl PronunciationNormalizer {
 
         let mut candidates: Vec<Candidate> = Vec::new();
 
-        // Priority 1: Global dictionary entries (longest terms matched first)
-        let mut sorted_entries: Vec<&PronunciationEntry> = config
-            .entries
+        let mut project_entries: Vec<&PronunciationEntry> = config
+            .project_entries
             .iter()
             .filter(|e| !e.term.is_empty() && !e.spoken.is_empty())
             .collect();
-        sorted_entries.sort_by(|a, b| b.term.len().cmp(&a.term.len()));
+        project_entries.sort_by(|a, b| b.term.len().cmp(&a.term.len()));
 
-        for entry in sorted_entries {
+        for entry in project_entries {
+            for (idx, _) in slice.match_indices(&entry.term) {
+                candidates.push(Candidate {
+                    start: idx,
+                    end: idx + entry.term.len(),
+                    spoken: entry.spoken.clone(),
+                    source: PronunciationSpanSource::ProjectDictionary,
+                    rule_name: entry.note.clone().unwrap_or_else(|| "项目词典".to_string()),
+                    priority: 1,
+                });
+            }
+        }
+
+        let mut global_entries: Vec<&PronunciationEntry> = config
+            .global_entries
+            .iter()
+            .filter(|e| !e.term.is_empty() && !e.spoken.is_empty())
+            .collect();
+        global_entries.sort_by(|a, b| b.term.len().cmp(&a.term.len()));
+
+        for entry in global_entries {
             for (idx, _) in slice.match_indices(&entry.term) {
                 candidates.push(Candidate {
                     start: idx,
@@ -297,12 +435,11 @@ impl PronunciationNormalizer {
                     spoken: entry.spoken.clone(),
                     source: PronunciationSpanSource::Dictionary,
                     rule_name: entry.note.clone().unwrap_or_else(|| "全局词典".to_string()),
-                    priority: 1,
+                    priority: 2,
                 });
             }
         }
 
-        // Priority 2: Auto-rules
         if config.auto_rules.versions {
             for m in version_regex().find_iter(slice) {
                 candidates.push(Candidate {
@@ -311,7 +448,7 @@ impl PronunciationNormalizer {
                     spoken: format_version_cn(m.as_str()),
                     source: PronunciationSpanSource::AutoRule,
                     rule_name: "版本号".to_string(),
-                    priority: 2,
+                    priority: 3,
                 });
             }
         }
@@ -323,7 +460,7 @@ impl PronunciationNormalizer {
                     spoken: format_percentage_cn(m.as_str()),
                     source: PronunciationSpanSource::AutoRule,
                     rule_name: "百分比".to_string(),
-                    priority: 3,
+                    priority: 4,
                 });
             }
         }
@@ -338,7 +475,7 @@ impl PronunciationNormalizer {
                     spoken: digits_to_cn(&digits),
                     source: PronunciationSpanSource::AutoRule,
                     rule_name: "年份".to_string(),
-                    priority: 4,
+                    priority: 5,
                 });
             }
         }
@@ -350,7 +487,7 @@ impl PronunciationNormalizer {
                     spoken: format_decimal_cn(m.as_str()),
                     source: PronunciationSpanSource::AutoRule,
                     rule_name: "小数".to_string(),
-                    priority: 5,
+                    priority: 6,
                 });
             }
         }
@@ -427,6 +564,50 @@ impl PronunciationNormalizer {
             *display_char_cursor += char_len;
         }
     }
+}
+
+fn char_index_to_byte_offset(s: &str, char_idx: usize) -> Option<usize> {
+    if char_idx == 0 {
+        return Some(0);
+    }
+    let mut count = 0usize;
+    for (byte_idx, _) in s.char_indices() {
+        if count == char_idx {
+            return Some(byte_idx);
+        }
+        count += 1;
+    }
+    if count == char_idx {
+        Some(s.len())
+    } else {
+        None
+    }
+}
+
+fn map_display_char_to_raw_byte(
+    raw_text: &str,
+    span: &PronunciationSpan,
+    display_char_pos: usize,
+    is_start: bool,
+) -> Option<usize> {
+    if span.raw_byte_start > span.raw_byte_end
+        || span.raw_byte_end > raw_text.len()
+        || !raw_text.is_char_boundary(span.raw_byte_start)
+        || !raw_text.is_char_boundary(span.raw_byte_end)
+    {
+        return None;
+    }
+    if span.source == PronunciationSpanSource::InlineOverride {
+        return if is_start {
+            Some(span.raw_byte_start)
+        } else {
+            Some(span.raw_byte_end)
+        };
+    }
+    let local_char_offset = display_char_pos.checked_sub(span.display_char_start)?;
+    let raw_slice = &raw_text[span.raw_byte_start..span.raw_byte_end];
+    let local_byte_offset = char_index_to_byte_offset(raw_slice, local_char_offset)?;
+    Some(span.raw_byte_start + local_byte_offset)
 }
 
 fn digits_to_cn(digits: &str) -> String {
@@ -594,5 +775,169 @@ mod tests {
 
         let reverted = PronunciationNormalizer::removing_inline_override(&overridden, span2);
         assert_eq!(reverted, raw);
+    }
+
+    #[test]
+    fn effective_priority_and_project_auto_rule_override() {
+        let mut global = PronunciationConfig::default();
+        global.entries.push(PronunciationEntry::new(
+            "Qwen3",
+            "千问三",
+            Some("全局模型".into()),
+        ));
+        global.entries.push(PronunciationEntry::new(
+            "TakeOne",
+            "泰克万",
+            None,
+        ));
+
+        let project = ProjectPronunciationConfig {
+            auto_rules_override: Some(PronunciationAutoRules {
+                decimals: false,
+                percentages: true,
+                versions: true,
+                years: true,
+            }),
+            entries: vec![
+                PronunciationEntry::new("Qwen3", "通义千问三", Some("项目覆盖".into())),
+                PronunciationEntry::new("5.20", "五月二十", None),
+            ],
+        };
+
+        let effective = global.resolve_with_project(&project);
+        let raw = "[Qwen3|行内千问] 对比 Qwen3 与 TakeOne，日期 5.20，阈值 3.14，增长 25%。";
+        let analysis = PronunciationNormalizer::analyze_effective(raw, &effective);
+
+        assert_eq!(
+            analysis.display_text,
+            "Qwen3 对比 Qwen3 与 TakeOne，日期 5.20，阈值 3.14，增长 25%。"
+        );
+        assert_eq!(
+            analysis.spoken_text,
+            "行内千问对比通义千问三与泰克万，日期五月二十，阈值 3.14，增长百分之二十五。"
+        );
+
+        let ann = analysis.annotations();
+        assert_eq!(ann.len(), 5);
+        assert_eq!(ann[0].source, PronunciationSpanSource::InlineOverride);
+        assert_eq!(ann[0].spoken, "行内千问");
+        assert_eq!(ann[1].source, PronunciationSpanSource::ProjectDictionary);
+        assert_eq!(ann[1].spoken, "通义千问三");
+        assert_eq!(ann[1].rule_name.as_deref(), Some("项目覆盖"));
+        assert_eq!(ann[2].source, PronunciationSpanSource::Dictionary);
+        assert_eq!(ann[2].spoken, "泰克万");
+        assert_eq!(ann[3].source, PronunciationSpanSource::ProjectDictionary);
+        assert_eq!(ann[3].spoken, "五月二十");
+        assert_eq!(ann[3].rule_name.as_deref(), Some("项目词典"));
+        assert_eq!(ann[4].source, PronunciationSpanSource::AutoRule);
+        assert_eq!(ann[4].spoken, "百分之二十五");
+
+        assert_eq!(
+            serde_json::to_string(&PronunciationSpanSource::ProjectDictionary).unwrap(),
+            "\"projectDictionary\""
+        );
+    }
+
+    #[test]
+    fn inline_override_range_handles_utf8_rules_and_existing_inline_spans() {
+        let mut config = PronunciationConfig::default();
+        config
+            .entries
+            .push(PronunciationEntry::new("Qwen3", "千问三", None));
+
+        let plain_raw = "这是一个重要问题";
+        let plain_analysis = PronunciationNormalizer::analyze(plain_raw, &config);
+        assert_eq!(
+            PronunciationNormalizer::applying_inline_override_range(
+                plain_raw,
+                &plain_analysis,
+                4,
+                5,
+                "虫",
+            )
+            .as_deref(),
+            Some("这是一个[重|虫]要问题")
+        );
+
+        let rule_raw = "今天实测 Qwen3 的 5.20 版本";
+        let rule_analysis = PronunciationNormalizer::analyze(rule_raw, &config);
+        let qwen_start = "今天实测 ".chars().count();
+        assert_eq!(
+            PronunciationNormalizer::applying_inline_override_range(
+                rule_raw,
+                &rule_analysis,
+                qwen_start,
+                qwen_start + 5,
+                "扣文三",
+            )
+            .as_deref(),
+            Some("今天实测 [Qwen3|扣文三] 的 5.20 版本")
+        );
+        let dec_20_start = "今天实测 Qwen3 的 5.".chars().count();
+        assert_eq!(
+            PronunciationNormalizer::applying_inline_override_range(
+                rule_raw,
+                &rule_analysis,
+                dec_20_start,
+                dec_20_start + 2,
+                "二十",
+            )
+            .as_deref(),
+            Some("今天实测 Qwen3 的 5.[20|二十] 版本")
+        );
+
+        let inline_raw = "今天实测 [5.20|五点二零] 版本";
+        let inline_analysis = PronunciationNormalizer::analyze(inline_raw, &config);
+        let partial_inside_start = "今天实测 5.".chars().count();
+        assert_eq!(
+            PronunciationNormalizer::applying_inline_override_range(
+                inline_raw,
+                &inline_analysis,
+                partial_inside_start,
+                partial_inside_start + 2,
+                "五点二十",
+            )
+            .as_deref(),
+            Some("今天实测 [5.20|五点二十] 版本")
+        );
+
+        let cross_start = "今天".chars().count();
+        let cross_end = "今天实测 5.".chars().count();
+        assert_eq!(
+            PronunciationNormalizer::applying_inline_override_range(
+                inline_raw,
+                &inline_analysis,
+                cross_start,
+                cross_end,
+                "实测五点二十",
+            )
+            .as_deref(),
+            Some("今天[实测 5.20|实测五点二十] 版本")
+        );
+
+        assert!(PronunciationNormalizer::applying_inline_override_range(
+            plain_raw,
+            &plain_analysis,
+            5,
+            5,
+            "虫",
+        )
+        .is_none());
+        assert!(PronunciationNormalizer::applying_inline_override_range(
+            plain_raw,
+            &plain_analysis,
+            0,
+            99,
+            "虫",
+        )
+        .is_none());
+        assert!(PronunciationNormalizer::applying_inline_override_range(
+            plain_raw,
+            &plain_analysis,
+            4,
+            5,
+            "   ",
+        )
+        .is_none());
     }
 }

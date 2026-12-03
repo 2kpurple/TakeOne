@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use super::pronunciation::PronunciationConfig;
+use super::pronunciation::{ProjectPronunciationConfig, PronunciationConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,6 +185,8 @@ pub struct ProjectConfig {
     pub default_pause_ms: i32,
     #[serde(default)]
     pub mastering: MasteringConfig,
+    #[serde(default)]
+    pub pronunciation: ProjectPronunciationConfig,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

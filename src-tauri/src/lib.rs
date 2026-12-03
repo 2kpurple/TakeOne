@@ -15,8 +15,8 @@ use takeone_core::domain::{
 use takeone_core::engine::{AsrRequest, AudioInferenceClient, EngineLaunchConfig, LocalAudioEngine};
 use takeone_core::store::{
     AudioImportInspection, ExportResult, ModelFamilySpec, ModelInventoryEntry, ModelStore,
-    ProjectOrchestrator, ProjectStore, ProjectSummary, TakeOnePaths, VoiceAuditionResult,
-    VoiceBankStore, WorkbenchSnapshot,
+    ProjectOrchestrator, ProjectStore, ProjectSummary, PromotePronunciationResult, TakeOnePaths,
+    VoiceAuditionResult, VoiceBankStore, WorkbenchSnapshot,
 };
 
 struct AppRuntime {
@@ -371,6 +371,31 @@ async fn apply_inline_override(
 }
 
 #[tauri::command]
+async fn apply_inline_override_range(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    segment_id: String,
+    display_char_start: usize,
+    display_char_end: usize,
+    new_spoken: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.apply_inline_override_range(
+        &dir,
+        &segment_id,
+        display_char_start,
+        display_char_end,
+        &new_spoken,
+        &settings.pronunciation,
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
 async fn remove_inline_override(
     state: State<'_, AppRuntime>,
     project_id: String,
@@ -383,6 +408,67 @@ async fn remove_inline_override(
     let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
     let orch = ProjectOrchestrator::new(paths);
     orch.remove_inline_override(&dir, &segment_id, &span, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn add_project_pronunciation_entry(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    term: String,
+    spoken: String,
+    note: Option<String>,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.add_project_pronunciation_entry(&dir, term, spoken, note, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn delete_project_pronunciation_entry(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    entry_id: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.delete_project_pronunciation_entry(&dir, &entry_id, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn update_project_pronunciation_rules(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    auto_rules_override: Option<PronunciationAutoRules>,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.update_project_pronunciation_rules(&dir, auto_rules_override, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn promote_project_pronunciation_entry(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    entry_id: String,
+) -> Result<PromotePronunciationResult, String> {
+    let paths = state.paths.lock().await.clone();
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.promote_project_pronunciation_entry(&dir, &entry_id)
         .map_err(map_err)
 }
 
@@ -937,7 +1023,12 @@ pub fn run() {
             select_take,
             delete_take,
             apply_inline_override,
+            apply_inline_override_range,
             remove_inline_override,
+            add_project_pronunciation_entry,
+            delete_project_pronunciation_entry,
+            update_project_pronunciation_rules,
+            promote_project_pronunciation_entry,
             render_project,
             export_project,
             add_preset_voice,
