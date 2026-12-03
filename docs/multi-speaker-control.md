@@ -1,120 +1,129 @@
-# TakeOne 多角色配音控制机制说明
+# TakeOne 多角色配音控制设计规格
 
-本文档属于说明文档（Explanation），基于当前 Tauri v2 与 Rust 工作区代码，说明 TakeOne 如何从剧本解析、角色绑定、TTS 合成路由、前端工作台到多轨导出控制多角色配音，并记录已核实的功能缺陷、未接线字段、性能瓶颈与改进顺序。界面交互设计见 [TakeOne UI 与交互设计规格说明](./ui-design-spec.md)，整体产品决策见 [TakeOne v1 产品规格与决策记录](./product-decisions.md)。
+本文档定义通过 `/grill-me` 访谈确认的 TakeOne 多角色配音目标设计，覆盖统一领域模型、`[@角色名]` 剧本语法、顶部角色条与卡片直切交互、两阶段批量合成流水线、多角色导出以及代码改造清单。整体产品规格见 [TakeOne v1 产品规格与决策记录](./product-decisions.md)，界面架构见 [TakeOne UI 与交互设计规格说明](./ui-design-spec.md)。
 
-## 总体判断
+## 设计目标与核心取舍
 
-TakeOne 当前采用三层机制控制多角色配音。第一层是 `script.md`，通过段首 `角色名：台词` 声明说话人，并用 `[停顿]`、`[语速]` 与 `[情绪]` 做段级覆盖。第二层是 `project.json` 中的 `cast` 映射表，负责将具名角色绑定到音色库中的 `VoiceProfile`。第三层是导出阶段的 `StemExportMode::PerSpeaker`，为每个角色生成与全片等长的对齐 WAV 音轨。
+旧版实现把旁白（`speaker: None` + `default_voice_id`）、具名角色（`cast`）、项目私有音色（`private_voices`）和单句指令拆成了多套并行路径，导致界面没有角色管理入口、新建默认模板语法失效、单句合成被无关未绑定角色误伤，且多角色交替合成频繁触发显存重载。
 
-核心主链路已经打通，但整体停留在最小可用阶段。角色级参数覆盖与项目私有音色仅停留在类型定义层，前端缺少角色表管理与角色名编辑入口，且新建项目的默认模板语法与解析器不匹配。在多角色交替合成场景下，当前单模型槽位与单槽克隆缓存设置会引发频繁重载。
+新设计从第一性原理收敛为三条原则：
 
-## 四个核心数据层
+1. **旁白即角色.** 不再区分默认旁白与具名角色两套机制。每个项目内置默认角色（默认 `"旁白"`），所有段落都显式归属于某个非空角色名，所有音色统一收口到全局 Voice Bank。
+2. **控制语法收口到 `[...]` 命名空间.** 剧本 `script.md` 中所有非朗读控制标记统一用方括号表达，段首使用 `[@角色名] 台词`，彻底消除正文冒号、时间、邮箱和 `@账号` 误判。
+3. **角色级管理与单句编辑物理分离.** 中栏顶部常驻轻量角色条（Cast Strip）统一管全片角色绑定与人设，卡片芯片直切单句说话人，右侧检查器只管单句台词、指令与抽卡，不再暗改全局 `cast`。
 
-多角色状态在 `crates/takeone-core` 中定义，并镜像到 [takeone.ts](../src/types/takeone.ts#L50-L224)。
+## 一、统一领域模型
 
-- **剧本段落层 (`ScriptSegment` 与 `SegmentDirectives`).** 定义于 [script.rs](../crates/takeone-core/src/domain/script.rs#L8-L40)。每段台词携带 `speaker: Option<String>` 与 `directives`（包含 `pause_after_ms`、`speed`、`emotion`）。`speaker` 为 `None` 表示默认旁白，为 `Some(name)` 表示具名角色。`content_fingerprint` 对 `speaker`、`resolved_tts_text` 与全部三个指令字段做 SHA-256 哈希，见 [script.rs](../crates/takeone-core/src/domain/script.rs#L168-L190)。
-- **项目角色映射层 (`ProjectConfig` 与 `CastAssignment`).** 定义于 [models.rs](../crates/takeone-core/src/domain/models.rs#L128-L194)。`default_voice_id` 服务于所有无前缀旁白段落。`cast: BTreeMap<String, CastAssignment>` 对具名角色做精确键查找，查不到时返回 `None`，不会回退到 `default_voice_id`，见 [models.rs](../crates/takeone-core/src/domain/models.rs#L188-L193)。`CastAssignment` 声明了 `speed` 与 `instruct`，但当前合成逻辑并未读取这两个字段。
-- **音色资产层 (`VoiceProfile` 与 `VoiceSource`).** 定义于 [models.rs](../crates/takeone-core/src/domain/models.rs) 与 [voices.rs](../crates/takeone-core/src/store/voices.rs)。每个音色包含 `default_speed`、`language` 与三种音源形态，分别是 `Cloned`（参考音频与参考文本）、`Preset`（内置 CustomVoice 说话人与 `default_instruct`）和 `Designed`（自然语言音色描述 `instruct`）。
-- **工作台同步状态层 (`SegmentSyncState` 与 `WorkbenchSnapshot`).** 定义于 [models.rs](../crates/takeone-core/src/domain/models.rs#L287-L292) 与 [projects.rs](../crates/takeone-core/src/store/projects.rs#L298-L436)。具名角色在 `cast` 中缺失时，该段状态变为 `UnmappedSpeaker(speaker)` 并汇总进 `unmapped_speakers`。角色重绑音色后，已有 Take 的 `TakeSource::Synthesized.voice_id` 与新 `resolved_voice_id` 不一致，段落自动变为 `Stale`，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L337-L350)。
+新模型直接收敛目标结构，不保留旧版 `defaultVoiceID`、`privateVoices` 与旧 `角色名：` 语法的兼容迁移层。
 
-## 端到端控制流程
+### 1. 项目配置 (`ProjectConfig`)
+
+定义在 [models.rs](../crates/takeone-core/src/domain/models.rs) 与 [takeone.ts](../src/types/takeone.ts)：
+
+- 移除 `default_voice_id` 与 `private_voices`。
+- 新增 `default_speaker: String`，新建项目默认设为 `"旁白"`。
+- `cast: BTreeMap<String, CastAssignment>` 存储项目全部角色配置。新建项目时自动在 `cast` 中写入 `default_speaker`，并绑定到用户选择的初始全局音色。
+- `CastAssignment` 包含三个生效字段：
+	- `voice_id: String`（必填，指向全局 Voice Bank 中的 `VoiceProfile.id`）。
+	- `speed: Option<f64>`（可选，角色级默认语速倍率）。
+	- `instruct: Option<String>`（可选，角色级默认情绪或风格提示词，仅对非克隆音色生效）。
+- 移除 `VoiceScope::ProjectPrivate`，全部音色统一为全局 Voice Bank 资产。
+
+### 2. 剧本段落 (`ScriptSegment`)
+
+定义在 [script.rs](../crates/takeone-core/src/domain/script.rs) 与 [takeone.ts](../src/types/takeone.ts)：
+
+- `speaker` 从 `Option<String>` 收敛为非空 `String`，非法无角色状态在编译期不可表达。
+- `SegmentSyncState` 保留 `UpToDate`、`Stale`、`Missing` 与 `UnmappedSpeaker(String)`。当 `seg.speaker` 不在 `config.cast` 中（或绑定的 `voice_id` 不存在于全局 Voice Bank）时，该段进入 `UnmappedSpeaker` 状态。
+- 角色色标统一前后端取模基数（统一 8 色或统一 6 色），不再出现后端 `% 8` 而前端 `% 6` 导致的撞色倾斜。
+
+### 3. 三级参数优先级与缓存指纹
+
+每次合成解析最终参数时，严格遵循三级覆盖顺序：
+
+- **语速优先级.** `seg.directives.speed` > `cast[speaker].speed` > `voice.default_speed`。
+- **情绪与风格优先级.** `seg.directives.emotion` > `cast[speaker].instruct` > 音色默认提示词。`Preset` 音色直接替换 `default_instruct`，`Designed` 音色以中文逗号拼接到 `instruct` 尾部，`Cloned` 音色忽略情绪指令。
+
+为避免无效重配并确保角色级改动可靠失效，缓存指纹调整为两项明确规则：
+
+- `pause_after_ms` 移出合成指纹。调整段后停顿只在连续通听与导出拼接时生效，不再触发 TTS 重配。
+- 合成有效指纹（或 Take 对比元数据）改为基于实际送入引擎的 `speaker`、`resolved_tts_text`、`voice_id`、`effective_speed` 与生效后的 `effective_instruct`（克隆音色固定为 `None`）。修改角色级 `speed`、`instruct` 或重绑音色时，该角色受影响段落自动标记为 `Stale`；修改克隆角色的情绪不会触发无效重配。
+
+## 二、`script.md` 语法规范
+
+`script.md` 继续作为项目明文真源，支持外部编辑器与 AI Agent 直接读写。全部非朗读标记统一落在 `[...]` 控制域内：
+
+- **段首角色前缀.** `[@角色名] 台词`。正则开启 `(?s)` 跨行匹配，仅在段落开头匹配一次，匹配形如 `^\[@([^\s\[\]]{1,24})\]\s*(.+)$`（不允许角色名含空白与方括号）。
+- **行内控制指令.** 继续沿用 `[停顿 400ms]`、`[语速 1.08]`、`[情绪 兴奋]` 与读法覆写 `[原文|读法]`。因为只有角色标签紧跟 `@`，与行内指令零冲突。
+- **取消块级状态机.** 不支持独占一行的跨段落角色切换，每段自包含说话人信息，任意复制、剪切或重排段落不会串角色。
+- **纯文本粘贴兜底.** 未写 `[@角色名]` 前缀的普通段落自动归属 `config.default_speaker`（如 `"旁白"`），让单人口播贴稿零门槛。结构化编辑或保存回写（`ScriptMarkdownRebuilder`）时，每段统一规范输出为 `[@角色名] 台词`。
+- **零正文误判边界.** 正文中的 `@账号`、`@Override`、邮箱 `hi@takeone.app`、时间 `12:30` 与冒号句 `注意：别忘了` 均不会触发角色解析。如果段落首字符恰为字面 `[@...]`，在前面加上 `[@旁白] [@...]` 或使用 `\[@...]` 转义即可保留为朗读文本。
+- **新建项目默认模板.** [App.tsx](../src/App.tsx#L29-L31) 的默认模板同步改为 `[@旁白] 欢迎来到本期视频，今天我们来实测 TakeOne 本地配音工作台。`（或同步在 `cast` 注册模板中的角色）。
+
+## 三、工作台交互与拦截规范
+
+三栏工作室布局保持不变，但清晰划清角色级操作与单句级操作的界面边界。
+
+### 1. 顶部轻量角色条（Cast Strip）
+
+位于中栏顶部（筛选条上方或同区紧凑排列），常驻显示当前项目全部角色：
+
+- 每个角色显示为一个紧凑胶囊，包含色点、`@角色名` 与当前绑定音色名。未绑定音色（或音色已从全局库删除）的角色胶囊标黄并带告警标识。右侧提供 **新建角色** 按钮。
+- 点击任意角色胶囊弹出二级设置浮层，集中承接全部角色级操作：
+	1. **绑定或切换音色.** 下拉选择全局 Voice Bank 音色。未绑定状态使用空占位项（`value=""`），保证用户可直接选定任意音色并触发 `onChange`。
+	2. **角色级人设覆盖.** 可选设置本片专属语速滑块与情绪提示词（默认继承音色设置）。当绑定音色为 `Cloned` 时，情绪输入框自动隐藏或禁用并标注克隆音色不支持情绪指令。
+	3. **重命名角色.** 修改角色名并原子更新 `cast` 键名、`default_speaker`（若为默认角色）与 `script.md` 中所有对应段落前缀。
+	4. **删除角色.** 仅当该角色在 `script.md` 中无引用且不是 `default_speaker` 时允许删除。
+
+### 2. 台词卡片芯片直切
+
+每条台词卡片左上角展示 `@角色名` 色标芯片：
+
+- 点击芯片直接弹出本片角色列表，点选即可切换该句说话人，同时支持在下拉底部输入新角色名并即时创建。
+- 切换后直接调用 `update_segment` 写回 `script.md` 并刷新快照，无需切换到原文模式。
+- 点击 **添加新段落** 时默认沿用当前选中段角色（无选中时使用 `default_speaker`）。
+
+### 3. 右侧检查器职责收敛
+
+右侧检查器只聚焦当前选中单句的精细控制：
+
+- 移除检查器里的全局音色绑定下拉框，避免编辑单句时无意改动整个角色的音色。
+- 保留该段角色只读提示（带快捷跳转或打开角色条弹层的入口）、本段读法覆写、段级语音指令（停顿、语速、情绪，其中克隆音色隐藏情绪项）、Take 列表与抽卡重录、质检详情与删除段落。
+
+### 4. 未绑定角色按段精准拦截
+
+- 未绑定音色的角色仅禁用自身段落的 **合成此句** 与 **重录新版本** 按钮，并在顶部角色条高亮待绑定胶囊。
+- 其他已绑定角色的单句合成与抽卡完全放行，后端 `render_project` 校验未绑定角色时仅检查目标段落范围（`only_segment_id`）。
+- 点击顶部 **增量配音**（全片渲染）时，只合成所有已绑定且待配或过期的段落，跳过未绑定段落，并在结束后提示跳过的未绑定角色名称。
+- 同步修复 `ProjectStore::build_summary` 与 `load_snapshot` 的就绪统计口径，确保侧边栏计数实时一致。
+
+## 四、两阶段批量合成流水线
+
+为消除当前 `max_loaded_models: 1` 与每句即时对齐带来的反复模型驱逐，全片增量配音改为两阶段调度，单句合成路径保持低延迟即时完成：
 
 ```mermaid
-flowchart TD
-	A["script.md (角色前缀与行内指令)"] --> B["ScriptParser::parse"]
-	B --> C["ScriptSegment (speaker, directives, fingerprint)"]
-	D["project.json (defaultVoiceID, cast, privateVoices)"] --> E["ProjectStore::load_snapshot"]
-	C --> E
-	E --> F{"speaker 绑定检查"}
-	F -->|"未绑定"| G["UnmappedSpeaker 状态并阻断合成"]
-	F -->|"已绑定"| H["ProjectOrchestrator::render_project"]
-	H --> I{"VoiceSource 路由"}
-	I -->|"Cloned"| J["base_tts + CloneIcl (参考音频变速缓存, 忽略 emotion)"]
-	I -->|"Preset"| K["custom_voice_tts + CustomVoice (emotion 覆盖 default_instruct, 输出后变速)"]
-	I -->|"Designed"| L["voice_design_tts + VoiceDesign (instruct 拼接 emotion, 输出后变速)"]
-	J --> M["qwen3_forced_aligner 词级对齐与 QC"]
-	K --> M
-	L --> M
-	M --> N["export_project (master.wav, PerSpeaker Stems, timeline.json)"]
+flowchart LR
+	A["筛选已绑定且待配/过期段落"] --> B["阶段一: 按 (TTS 检查点, speaker) 分组批量跑 TTS"]
+	B --> C["写入 Take WAV 与 QC 重试"]
+	C --> D["阶段二: 统一批量调用 qwen3_forced_aligner"]
+	D --> E["写入 align.json 并更新 manifest.json"]
 ```
 
-### 1. 剧本解析与回写
+- **阶段一（分组 TTS）.** 将本次待合成段落按 `(TTS 模型变体, speaker)` 分组依次执行。同一模型检查点内的全部段落连续跑完，避免 `base_tts`、`custom_voice_tts` 与 `voice_design_tts` 之间来回切换。
+- **阶段二（集中对齐）.** 待全部 TTS 阶段完成后，统一加载一次 `qwen3_forced_aligner` 为新生成的 Take 写入 `align.json`。对齐语言参数改为读取对应音色的 `voice.language`，不再硬编码 `"Chinese"`。
+- **扩大克隆缓存槽位.** 将 [qwen3_tts.json](../.engine/macos-arm64/model_specs/qwen3_tts.json#L285-L291) 中 `voice_prompt_cache_slots` 默认值从 `1` 提高到 `8`，减少双人或多人克隆对话的参考音频重复编码。
 
-`ScriptParser::parse` 按空行与 `#` 标题切分段落，见 [script.rs](../crates/takeone-core/src/domain/script.rs#L87-L166)。`extract_speaker` 用正则 `^([^\s:：\[\]#]{1,24})\s*[:：]\s*(.+)$` 提取行首角色名，并排除 `http` 与 `https`，见 [script.rs](../crates/takeone-core/src/domain/script.rs#L79-L82) 与 [script.rs](../crates/takeone-core/src/domain/script.rs#L192-L202)。匹配失败时归为 `speaker: None`。
+## 五、多角色导出规范
 
-`extract_directives` 扫描 `[...]` 并跳过含 `|` 的读法标记 `[原文|读法]`，解析 `停顿`、`pause`、`语速`、`speed`、`情绪`、`语气` 与 `emotion`。无法识别的方括号内容原样留在台词文本中，见 [script.rs](../crates/takeone-core/src/domain/script.rs#L204-L288)。结构化修改后由 `ScriptMarkdownRebuilder::rebuild` 回写为 `角色：台词 [停顿 ...] [语速 ...] [情绪 ...]`，见 [script.rs](../crates/takeone-core/src/domain/script.rs#L299-L343)。
+- **分角色响度平衡.** `AudioProcessor::master_and_concatenate`（[audio.rs](../crates/takeone-core/src/store/audio.rs#L215-L359)）在拼接母带前，先按角色把各角色的全部有效片段均衡到一致的目标 LUFS，再做整体峰值限制（`-1 dBFS`）与拼接，消除克隆音色和预设音色之间的响度落差。
+- **`words.json` 补齐角色元信息.** `SubtitleExporter::build`（[subtitle.rs](../crates/takeone-core/src/domain/subtitle.rs#L43-L92)）输出的每个词级条目补充 `speaker` 与 `segmentId` 字段，供下游剪辑和字幕工具按角色上色。
+- **按角色分轨导出防冲突.** `StemExportMode::PerSpeaker` 导出前清空 `export/stems/` 目录下的历史文件。对清洗后出现碰撞的 `slug_id` 追加数字后缀（如 `-2`）去重。因已消除 `speaker: None`，不再存在无角色段与 `"default"` 角色混轨问题。
+- **保持克制范围.** 不新增同角色与换人独立停顿开关，也不新增 `captions.srt` 角色前缀开关。
 
-### 2. 角色绑定与状态计算
+## 六、代码改造清单（待实施）
 
-`ProjectOrchestrator::assign_speaker` 是唯一的角色绑定入口，通过 Tauri 命令 `assign_speaker` 暴露，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L668-L694) 与 [lib.rs](../src-tauri/src/lib.rs#L894)。传入非空角色名时写入 `config.cast[name]`，传入 `None` 或空串时更新 `config.default_voice_id`。`ProjectStore::load_snapshot` 负责为每段解析 `resolved_voice_id`、计算 `SegmentSyncState`，并用 DJB2 哈希生成 `speaker_color_index`，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L387-L391) 与 [projects.rs](../crates/takeone-core/src/store/projects.rs#L1253-L1259)。
-
-### 3. 合成路由与参数优先级
-
-`ProjectOrchestrator::render_project` 先全量校验 `unmapped_speakers`，随后按剧本顺序逐段合成，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L767-L872)。音色查找先匹配 `config.private_voices`，再回退到全局 `VoiceBankStore`，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L823-L829)。
-
-语速当前只走两级优先级，即 `seg.directives.speed` 覆盖 `voice.default_speed`，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L1044)。因为 Qwen3-TTS 不支持原生 `speed` 请求字段，三种音色在 [projects.rs](../crates/takeone-core/src/store/projects.rs#L1133-L1204) 中分别走不同路径：
-
-- **`Cloned` 音色.** 路由到 `models.base_tts` 并构建 `TtsVoiceMode::CloneIcl`。当语速不为 `1.0` 时，系统对参考音频做变速不变调并缓存在 `runtime/stretched-refs/`，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L1206-L1250)。该分支忽略 `seg.directives.emotion`。
-- **`Preset` 音色.** 路由到 `models.custom_voice_tts` 并构建 `TtsVoiceMode::CustomVoice`。`seg.directives.emotion` 直接替换音色自带的 `default_instruct`，语速在合成完成后对输出 WAV 做后置变速，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L1051-L1078) 与 [projects.rs](../crates/takeone-core/src/store/projects.rs#L1174-L1176)。
-- **`Designed` 音色.** 路由到 `models.voice_design_tts` 并构建 `TtsVoiceMode::VoiceDesign`。`emotion` 以中文逗号拼接到 `instruct` 尾部，语速同样采用输出后置变速，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L1191-L1194)。
-
-采样参数（`temperature`、`top_p`、`top_k`、`repetition_penalty`）按模型家族全局读取自 `settings.json`，不支持按角色配置，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L1054-L1056)。
-
-### 4. 前端工作台交互
-
-[Workbench.tsx](../src/components/Workbench.tsx#L805-L841) 在每条卡片上显示角色色点、角色名（空值显示 **默认旁白**）与 **未绑定音色** 红标。存在未绑定角色时，顶部显示引导条并禁用 **增量配音** 按钮，见 [Workbench.tsx](../src/components/Workbench.tsx#L647-L652) 与 [Workbench.tsx](../src/components/Workbench.tsx#L702-L721)。
-
-右侧检查器展示选中段落的角色名与音色下拉框，切换音色会调用 `onAssignSpeaker` 并更新项目级 `config.cast[speaker]`，对该角色的全部段落生效，见 [Workbench.tsx](../src/components/Workbench.tsx#L1175-L1210)。界面当前没有角色名输入框或角色表，新增、切换或重命名角色只能切到 `script.md` 原文视图手动修改后保存，见 [Workbench.tsx](../src/components/Workbench.tsx#L1100-L1138)。
-
-### 5. 多角色导出
-
-`export_project` 调用 `AudioProcessor::master_and_concatenate` 拼接母带，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L930-L1029) 与 [audio.rs](../crates/takeone-core/src/store/audio.rs#L215-L359)。全片所有角色合并计算单一 `master_gain` 并归一化到目标 LUFS，不做分角色响度平衡，见 [audio.rs](../crates/takeone-core/src/store/audio.rs#L289-L304)。段间停顿统一取 `seg.directives.pause_after_ms` 或 `config.default_pause_ms`，不区分同角色连说与切换角色，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L965-L968)。
-
-启用 `StemExportMode::PerSpeaker` 时，系统按角色在 `export/stems/speaker-<slug>.wav` 输出与全片等长、非发言时段补零的对齐分轨，无角色段归入 `speaker-default.wav`，见 [audio.rs](../crates/takeone-core/src/store/audio.rs#L328-L349)。字幕产物中仅 `timeline.json` 保留 `speaker` 字段，`captions.srt` 与 `words.json` 均不包含角色标识，见 [subtitle.rs](../crates/takeone-core/src/domain/subtitle.rs#L43-L92)。
-
-## 关键文件分布
-
-- [script.rs](../crates/takeone-core/src/domain/script.rs) 负责角色前缀正则、行内指令提取、指纹计算与 Markdown 重建。
-- [models.rs](../crates/takeone-core/src/domain/models.rs) 定义 `ProjectConfig`、`CastAssignment`、`SegmentSyncState` 与 `slug_id`。
-- [projects.rs](../crates/takeone-core/src/store/projects.rs) 负责快照构建、`assign_speaker`、`render_project`、`build_voice_mode` 与 `export_project`。
-- [voices.rs](../crates/takeone-core/src/store/voices.rs) 管理全局音色库与参考音频路径解析。
-- [audio.rs](../crates/takeone-core/src/store/audio.rs) 负责母带拼接、响度均衡与按角色分轨导出。
-- [subtitle.rs](../crates/takeone-core/src/domain/subtitle.rs) 生成 `captions.srt`、`words.json` 与 `timeline.json`。
-- [lib.rs](../src-tauri/src/lib.rs) 配置引擎最大常驻模型数并注册 42 个 Tauri IPC 命令。
-- [App.tsx](../src/App.tsx) 与 [Workbench.tsx](../src/components/Workbench.tsx) 承接新建项目默认剧本、卡片色标、未绑定引导条、检查器音色绑定与导出浮层。
-- [qwen3_tts.json](../.engine/macos-arm64/model_specs/qwen3_tts.json) 声明 Qwen3-TTS 会话级与请求级参数，包含 `voice_prompt_cache_slots`。
-
-## 已知缺陷与实现缺口
-
-### 1. 明确的功能 Bug
-
-- **新建项目默认模板语法错误.** [App.tsx](../src/App.tsx#L29-L31) 将新建项目默认剧本预填为 `# 开场\n[主持人] 欢迎来到本期视频...`。后端正则 [script.rs](../crates/takeone-core/src/domain/script.rs#L81) 排除了 `[` 与 `]`，且 `extract_directives` 不认识 `[主持人]`。最终该段被解析为 `speaker: None`，字面 `[主持人]` 会留在台词里被送进 TTS 朗读。对照 [backend.ts](../src/api/backend.ts#L1033) 的 mock 数据使用的是正确的 `主持人：...` 语法。
-- **一键绑定按钮绑错了默认音色.** [Workbench.tsx](../src/components/Workbench.tsx#L708-L719) 的 **全部绑定默认音色** 按钮调用 `onAssignSpeaker(sp, voices[0].id)`，绑定的是全局音色库第一项，而不是项目的 `snapshot.config.defaultVoiceID`。
-- **检查器下拉框无法把未绑定角色直接绑到项目默认音色.** [Workbench.tsx](../src/components/Workbench.tsx#L1198-L1199) 将 `<select>` 的值设为 `selectedCard.resolvedVoiceId ?? snapshot.config.defaultVoiceID`。角色未绑定时下拉框表面已选中默认音色，直接选择该项不会触发 `onChange`，用户必须先选其他音色再切回默认音色。
-- **单句合成在未绑定场景下前后端冲突.** 卡片 **合成此句**（[Workbench.tsx](../src/components/Workbench.tsx#L959)）与检查器 **重录新版本**（[Workbench.tsx](../src/components/Workbench.tsx#L1281)）均未禁用。后端 `render_project` 在过滤 `only_segment_id` 之前就校验了全剧本所有角色，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L782-L795)。只要剧本里有一个无关角色未绑定，其他已绑定角色的单句合成也会失败。
-- **侧边栏就绪数与工作台不一致.** `ProjectStore::build_summary` 只比对了 `content_fingerprint` 与文件存在性，遗漏了 `voice_matches` 与未绑定角色校验，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L456-L467)。重绑角色音色后，项目列表仍显示旧的就绪数。
-- **多行段落与含冒号普通句存在正则误判.** [script.rs](../crates/takeone-core/src/domain/script.rs#L81) 未开启 `(?s)`，多行段落中的 `.+` 无法跨换行匹配，整段退化为 `speaker: None` 并把 `主持人：` 读出声。反过来，单行段落中的 `12:30 开会` 或 `注意：别忘了` 会被误识别为角色名并触发未绑定阻断。
-- **按角色分轨导出存在命名碰撞与旧文件残留.** [audio.rs](../crates/takeone-core/src/store/audio.rs#L332-L348) 将无角色段命名为 `"default"`，若剧本存在名为 `default` 的角色，两者会合并到同一轨。不同角色名经 `slug_id`（[models.rs](../crates/takeone-core/src/domain/models.rs#L438-L459)）清洗后可能产出相同文件名并覆盖前者，且重新导出前不会清理 `export/stems/` 下的历史文件。
-- **强制对齐硬编码中文语言.** [projects.rs](../crates/takeone-core/src/store/projects.rs#L1088) 调用 `qwen3_forced_aligner` 时写死 `language: "Chinese"`，忽略了 `voice.language`，外语角色的词级时间戳对齐精度会下降（代码推断）。
-- **角色色盘取模不均.** 后端 `stable_color_index` 对哈希取 `% 8`（[projects.rs](../crates/takeone-core/src/store/projects.rs#L1258)），前端 `SPEAKER_COLORS` 只有 6 种颜色再取 `% 6`（[Workbench.tsx](../src/components/Workbench.tsx#L74) 与 [Workbench.tsx](../src/components/Workbench.tsx#L777)），前两种颜色的撞色概率翻倍。
-
-### 2. 未接线字段与规格差距
-
-- **`CastAssignment.speed` 与 `CastAssignment.instruct` 完全未接线.** 这两个字段定义于 [models.rs](../crates/takeone-core/src/domain/models.rs#L132-L134) 与 [takeone.ts](../src/types/takeone.ts#L50-L54)，但 `synthesize_segment_with_retry` 从未读取，前端没有编辑入口，且 `assign_speaker` 每次调用都会将它们重置为 `None`，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L680-L684)。
-- **`private_voices` 只有半截查找逻辑.** `render_project` 虽优先查 `config.private_voices`，但 [lib.rs](../src-tauri/src/lib.rs#L884-L927) 没有项目私有音色的增删改命令，`synthesize_voice_audition` 忽略了它（[projects.rs](../crates/takeone-core/src/store/projects.rs#L882)），且 `resolve_reference_audio` 将相对路径拼到了全局 `voices_directory` 而非 `project_dir`（[voices.rs](../crates/takeone-core/src/store/voices.rs#L63-L78)）。
-- **指纹包含了无效或非合成字段.** 克隆音色忽略 `[情绪]`，但 `emotion` 计入了 `content_fingerprint`，修改情绪会触发无实际变化的重配（[script.rs](../crates/takeone-core/src/domain/script.rs#L186-L188) 与 [projects.rs](../crates/takeone-core/src/store/projects.rs#L1141-L1165)）。`pause_after_ms` 只在导出拼接时生效，却也计入指纹，调整停顿会强制重跑 TTS（[script.rs](../crates/takeone-core/src/domain/script.rs#L178-L180)）。
-- **界面规格未落地且缺少自动化测试.** [ui-design-spec.md](./ui-design-spec.md#L59-L65) 要求检查器支持编辑角色名，并在未选中段落时显示项目概览，但 [Workbench.tsx](../src/components/Workbench.tsx#L1143-L1194) 将角色名渲染为只读文本并在无选中段时隐藏检查器，且缺少角色重命名、解绑与按角色批量重配命令。`e2e/` 中没有任何多角色 Playwright 用例，Rust 单元测试也未覆盖 `assign_speaker`、多角色 `render_project` 与 `UnmappedSpeaker` 流程。
-
-### 3. 多角色性能瓶颈
-
-- **单槽模型驱逐与对齐器乒乓重载.** [lib.rs](../src-tauri/src/lib.rs#L69) 将 `max_loaded_models` 硬编码为 `1`。`render_project` 按剧本顺序逐段串行渲染，且每句 TTS 后立刻调用 `qwen3_forced_aligner`，见 [projects.rs](../crates/takeone-core/src/store/projects.rs#L1083-L1097)。每合成一句都要卸载 TTS、加载 Aligner、再重载 TTS。多角色混用克隆、预设与设计音色时，不同 Qwen3-TTS 权重交替加载会进一步拉慢整片渲染（代码推断）。
-- **克隆参考音频缓存默认仅 1 槽.** [qwen3_tts.json](../.engine/macos-arm64/model_specs/qwen3_tts.json#L285-L291) 中 `voice_prompt_cache_slots` 默认为 `1`。双人克隆对话交替发言时，每一句都会驱逐上一位角色的参考音频 prompt 缓存，导致重复编码（代码推断）。
-
-## 生产化改进顺序
-
-按投入产出比，多角色能力收口建议分四步推进：
-
-1. **修复 P0 阻塞 Bug.** 将 [App.tsx](../src/App.tsx#L30) 的默认模板改为 `主持人：...`。将 [Workbench.tsx](../src/components/Workbench.tsx#L713) 改为绑定 `snapshot.config.defaultVoiceID`。给检查器音色下拉框增加未绑定空占位项。将 `render_project` 的未绑定校验缩小到 `only_segment_id` 目标段。同步修正 `build_summary` 就绪统计与 `extract_speaker` 的 `(?s)` 多行正则。
-2. **补齐角色控制闭环.** 在 `Workbench` 增加项目级角色表（Cast Table），统一管理默认旁白音色、全部角色绑定与角色级 `speed`、`instruct` 覆盖，并在 `render_project` 接通 `段落指令 > 角色覆盖 > 音色默认` 三级优先级。同时在检查器开放角色名下拉与编辑，接入已有的 `update_segment` 命令。
-3. **修正指纹与导出边界.** 将 `pause_after_ms` 移出 `content_fingerprint`。`PerSpeaker` 导出前清空 `export/stems/` 并对碰撞的 `slug_id` 去重。将对齐器语言改为读取 `voice.language`。为 `captions.srt` 增加可选角色前缀开关。
-4. **消除多角色推理抖动.** 将 `render_project` 拆为两阶段流水线，先按模型检查点与角色分组批量跑 TTS，再统一批量跑 Aligner，同时将 `voice_prompt_cache_slots` 默认值调高到 4 或 8。
+1. **领域与解析层 (`crates/takeone-core/src/domain/`).** 重构 `ProjectConfig`（`default_speaker` + `cast`，移除 `default_voice_id` 与 `private_voices`）、`ScriptSegment.speaker: String`、`[@角色名]` 跨行无状态解析与回写、新合成指纹计算（移出 `pause_after_ms`，纳入生效参数），以及 `words.json` 补充 `speaker` 与 `segmentId`。
+2. **存储与编排层 (`crates/takeone-core/src/store/`).** 在 `ProjectOrchestrator` 实现 `upsert_cast_assignment`（含 `speed` 与 `instruct`）、`rename_speaker`、`delete_speaker`，改为按段范围校验未绑定角色、两阶段分组批量合成、对齐语言读 `voice.language`、修复 `build_summary` 统计、实现分角色响度平衡与 `export/stems/` 清理去重。同步调高 `qwen3_tts.json` 的 `voice_prompt_cache_slots` 至 `8`。
+3. **IPC 桥接层 (`src-tauri/src/lib.rs`).** 暴露 `upsert_cast_assignment`、`rename_speaker`、`delete_speaker` 命令并更新 `create_project` 与快照 DTO。
+4. **前端工作台 (`src/`).** 更新 `src/types/takeone.ts`、`src/api/backend.ts`（含 `BrowserFixtureBackend`）与 `App.tsx` 新建模板；在 `Workbench.tsx` 实现顶部轻量角色条与二级弹层、卡片 `@角色` 芯片直切、检查器去全局绑定、克隆音色隐藏情绪项与前后端统一色盘。
+5. **测试验证.** 补齐 Rust 单测（`[@角色]` 解析回写、纯文本兜底、角色级参数优先级与指纹失效、两阶段渲染分组、分角色响度与分轨去重）与 Playwright E2E 多角色用例。
