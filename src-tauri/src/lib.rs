@@ -900,16 +900,28 @@ async fn download_model(
 
     let pkg_id_clone = package_id.clone();
     let app_clone = app.clone();
+    let mut last_pct: Option<u64> = None;
+    let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
     model_store
         .download_model(&entry, settings.download_mirror, move |downloaded, total| {
-            let _ = app_clone.emit(
-                "model-download-progress",
-                DownloadProgressEvent {
-                    package_id: pkg_id_clone.clone(),
-                    downloaded_bytes: downloaded,
-                    total_bytes: total,
-                },
-            );
+            let pct = total
+                .filter(|&t| t > 0)
+                .map(|t| (downloaded.saturating_mul(100) / t).min(100));
+            let completed = total.map(|t| downloaded >= t).unwrap_or(false);
+            let pct_changed = pct.is_some() && pct != last_pct;
+            let elapsed_enough = last_emit.elapsed() >= std::time::Duration::from_millis(120);
+            if completed || pct_changed || elapsed_enough {
+                last_pct = pct;
+                last_emit = std::time::Instant::now();
+                let _ = app_clone.emit(
+                    "model-download-progress",
+                    DownloadProgressEvent {
+                        package_id: pkg_id_clone.clone(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                    },
+                );
+            }
         })
         .await
         .map_err(map_err)?;

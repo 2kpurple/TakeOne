@@ -96,11 +96,14 @@ export function App() {
     }).then((fn) => {
       unlistenFiles = fn;
     });
-    void listen<{ packageId: string; downloaded: number; total?: number | null }>(
+    void listen<{ packageId: string; downloadedBytes: number; totalBytes?: number | null }>(
       "model-download-progress",
       (ev) => {
-        const { packageId, downloaded, total } = ev.payload;
-        const pct = total && total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
+        const { packageId, downloadedBytes, totalBytes } = ev.payload;
+        const pct =
+          totalBytes && totalBytes > 0
+            ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
+            : 0;
         setDownloadProgress((prev) => ({ ...prev, [packageId]: pct }));
       },
     ).then((fn) => {
