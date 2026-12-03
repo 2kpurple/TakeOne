@@ -59,6 +59,11 @@ export interface MasteringConfig {
   targetLUFS: number;
 }
 
+export interface ProjectPronunciationConfig {
+  autoRulesOverride?: PronunciationAutoRules | null;
+  entries: PronunciationEntry[];
+}
+
 export interface ProjectConfig {
   schemaVersion: number;
   id: string;
@@ -67,6 +72,7 @@ export interface ProjectConfig {
   cast: Record<string, CastAssignment>;
   defaultPauseMs: number;
   mastering: MasteringConfig;
+  pronunciation: ProjectPronunciationConfig;
   createdAt: string;
   updatedAt: string;
 }
@@ -90,7 +96,17 @@ export interface PronunciationConfig {
   entries: PronunciationEntry[];
 }
 
-export type PronunciationSpanSource = "plain" | "inlineOverride" | "dictionary" | "autoRule";
+export type PronunciationSpanSource =
+  | "plain"
+  | "inlineOverride"
+  | "projectDictionary"
+  | "dictionary"
+  | "autoRule";
+
+export interface PromotePronunciationResult {
+  settings: TakeOneSettings;
+  snapshot: WorkbenchSnapshot;
+}
 
 export interface PronunciationSpan {
   id: number;

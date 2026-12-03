@@ -318,6 +318,7 @@ export function App() {
           <Workbench
             snapshot={snapshot}
             voices={bootstrap.voices}
+            globalAutoRules={bootstrap.settings.pronunciation.autoRules}
             accent={accent}
             appearance={appearance}
             inspectorOpen={inspectorOpen}
@@ -403,20 +404,82 @@ export function App() {
               }
             }}
             onApplyInlineOverride={async (segmentId, span, newSpoken) => {
-              const snap = await backend.applyInlineOverride(snapshot.config.id, segmentId, span, newSpoken);
-              setSnapshot(snap);
-              await refreshProjectsList();
+              const snap = await runSafe(() =>
+                backend.applyInlineOverride(snapshot.config.id, segmentId, span, newSpoken),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+            }}
+            onApplyInlineOverrideRange={async (segmentId, displayCharStart, displayCharEnd, newSpoken) => {
+              const snap = await runSafe(() =>
+                backend.applyInlineOverrideRange(
+                  snapshot.config.id,
+                  segmentId,
+                  displayCharStart,
+                  displayCharEnd,
+                  newSpoken,
+                ),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
             }}
             onRemoveInlineOverride={async (segmentId, span) => {
-              const snap = await backend.removeInlineOverride(snapshot.config.id, segmentId, span);
-              setSnapshot(snap);
-              await refreshProjectsList();
+              const snap = await runSafe(() =>
+                backend.removeInlineOverride(snapshot.config.id, segmentId, span),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+            }}
+            onAddProjectPronunciationEntry={async (term, spoken, note) => {
+              const snap = await runSafe(() =>
+                backend.addProjectPronunciationEntry(snapshot.config.id, term, spoken, note),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+            }}
+            onDeleteProjectPronunciationEntry={async (entryId) => {
+              const snap = await runSafe(() =>
+                backend.deleteProjectPronunciationEntry(snapshot.config.id, entryId),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+            }}
+            onUpdateProjectPronunciationRules={async (autoRulesOverride) => {
+              const snap = await runSafe(() =>
+                backend.updateProjectPronunciationRules(snapshot.config.id, autoRulesOverride),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+            }}
+            onPromoteProjectPronunciationEntry={async (entryId) => {
+              const res = await runSafe(() =>
+                backend.promoteProjectPronunciationEntry(snapshot.config.id, entryId),
+              );
+              if (res) {
+                setBootstrap((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+                setSnapshot(res.snapshot);
+                await refreshProjectsList();
+              }
             }}
             onAddGlobalPronunciation={async (term, spoken) => {
-              const updatedSettings = await backend.addPronunciationEntry(term, spoken);
+              const updatedSettings = await runSafe(() => backend.addPronunciationEntry(term, spoken));
+              if (!updatedSettings) return;
               setBootstrap((prev) => (prev ? { ...prev, settings: updatedSettings } : prev));
               const snap = await backend.loadProjectSnapshot(snapshot.config.id);
               setSnapshot(snap);
+              await refreshProjectsList();
             }}
             onRender={handleRender}
             onExport={(stemMode, mastering) => backend.exportProject(snapshot.config.id, stemMode, mastering)}

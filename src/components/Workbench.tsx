@@ -1,5 +1,7 @@
 import {
   AlertTriangle,
+  ArrowUpRight,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -22,12 +24,13 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauriRuntime, stableColorIndex } from "../api/backend";
 import type {
   AppearanceMode,
   ExportResult,
   MasteringConfig,
+  PronunciationAutoRules,
   PronunciationSpan,
   QcWarning,
   SegmentCardDto,
@@ -42,6 +45,7 @@ import type {
 interface WorkbenchProps {
   snapshot: WorkbenchSnapshot;
   voices: VoiceProfile[];
+  globalAutoRules: PronunciationAutoRules;
   accent: ThemeAccent;
   appearance: AppearanceMode;
   inspectorOpen: boolean;
@@ -70,7 +74,17 @@ interface WorkbenchProps {
   onSelectTake: (segmentId: string, takeId: string) => Promise<void>;
   onDeleteTake: (segmentId: string, takeId: string) => Promise<void>;
   onApplyInlineOverride: (segmentId: string, span: PronunciationSpan, newSpoken: string) => Promise<void>;
+  onApplyInlineOverrideRange: (
+    segmentId: string,
+    displayCharStart: number,
+    displayCharEnd: number,
+    newSpoken: string,
+  ) => Promise<void>;
   onRemoveInlineOverride: (segmentId: string, span: PronunciationSpan) => Promise<void>;
+  onAddProjectPronunciationEntry: (term: string, spoken: string, note?: string) => Promise<void>;
+  onDeleteProjectPronunciationEntry: (entryId: string) => Promise<void>;
+  onUpdateProjectPronunciationRules: (autoRulesOverride: PronunciationAutoRules | null) => Promise<void>;
+  onPromoteProjectPronunciationEntry: (entryId: string) => Promise<void>;
   onAddGlobalPronunciation: (term: string, spoken: string) => Promise<void>;
   onRender: (onlySegmentId: string | null, forceRetake: boolean) => Promise<void>;
   onExport: (stemMode: StemExportMode, mastering: MasteringConfig) => Promise<ExportResult>;
@@ -79,6 +93,40 @@ interface WorkbenchProps {
 }
 
 type FilterKind = "all" | "pending" | "qc";
+
+type PronPopoverPayload =
+  | {
+      mode: "span";
+      segmentId: string;
+      span: PronunciationSpan;
+      display: string;
+      badgeLabel: string;
+      badgeTone: "amber" | "teal" | "project";
+      draft: string;
+    }
+  | {
+      mode: "selection";
+      segmentId: string;
+      displayCharStart: number;
+      displayCharEnd: number;
+      display: string;
+      badgeLabel: string;
+      badgeTone: "amber" | "teal" | "project";
+      draft: string;
+    };
+
+type PronPopoverState = PronPopoverPayload & { x: number; y: number };
+
+const PRON_AUTO_RULE_ITEMS: ReadonlyArray<{
+  key: keyof PronunciationAutoRules;
+  title: string;
+  example: string;
+}> = [
+  { key: "decimals", title: "小数逐位朗读", example: "5.20 → 五点二零" },
+  { key: "percentages", title: "百分比规范化", example: "30% → 百分之三十" },
+  { key: "versions", title: "版本号规范化", example: "v2.5.1 → v 二点五点一" },
+  { key: "years", title: "四位年份逐位朗读", example: "2026年 → 二零二六年" },
+];
 
 const SPEAKER_COLORS = [
   "#D6453D",
@@ -114,9 +162,9 @@ function selectedTakeOf(card: SegmentCardDto): TakeRecord | null {
   return card.takes.find((t) => t.id === card.selectedTakeId) ?? card.takes[card.takes.length - 1] ?? null;
 }
 
-function buildPronunciationCandidates(span: PronunciationSpan): string[] {
-  const set = new Set<string>([span.spoken]);
-  const d = span.display.trim();
+function buildPronunciationCandidates(display: string, spoken: string): string[] {
+  const set = new Set<string>(spoken ? [spoken] : []);
+  const d = display.trim();
   if (/^\d+\.\d+$/.test(d)) {
     const [i, f] = d.split(".");
     const digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
@@ -133,10 +181,27 @@ function buildPronunciationCandidates(span: PronunciationSpan): string[] {
     const digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
     set.add([...d].map((c) => digits[Number(c)] ?? c).join(""));
     if (d === "2026") set.add("两千零二十六");
-  } else if (d.endsWith("%")) {
-    set.add(span.spoken);
+  } else if (d.endsWith("%") && spoken) {
+    set.add(spoken);
   }
   return Array.from(set).filter(Boolean).slice(0, 4);
+}
+
+function badgeForSpan(span: PronunciationSpan): { label: string; tone: "amber" | "teal" | "project" } {
+  if (span.source === "inlineOverride") {
+    return { label: span.ruleName || "行内指定", tone: "amber" };
+  }
+  if (span.source === "projectDictionary") {
+    return { label: span.ruleName || "项目词典", tone: "project" };
+  }
+  return { label: span.ruleName || "读法规则", tone: "teal" };
+}
+
+function codePointOffsetInContainer(container: Node, targetNode: Node, targetOffset: number): number {
+  const prefix = document.createRange();
+  prefix.selectNodeContents(container);
+  prefix.setEnd(targetNode, targetOffset);
+  return Array.from(prefix.toString()).length;
 }
 
 function activeHighlightRange(
@@ -184,6 +249,7 @@ function activeHighlightRange(
 export function Workbench({
   snapshot,
   voices,
+  globalAutoRules,
   accent,
   appearance,
   inspectorOpen,
@@ -202,7 +268,12 @@ export function Workbench({
   onSelectTake,
   onDeleteTake,
   onApplyInlineOverride,
+  onApplyInlineOverrideRange,
   onRemoveInlineOverride,
+  onAddProjectPronunciationEntry,
+  onDeleteProjectPronunciationEntry,
+  onUpdateProjectPronunciationRules,
+  onPromoteProjectPronunciationEntry,
   onAddGlobalPronunciation,
   onRender,
   onExport,
@@ -221,25 +292,21 @@ export function Workbench({
   const [exporting, setExporting] = useState(false);
   const [lastExport, setLastExport] = useState<ExportResult | null>(null);
 
-  const [popoverState, setPopoverState] = useState<{
-    segmentId: string;
-    span: PronunciationSpan;
-    x: number;
-    y: number;
-    draft: string;
-  } | null>(null);
+  const [popoverState, setPopoverState] = useState<PronPopoverState | null>(null);
 
-  // Continuous queue playback state (keeps activeSegId + activeTimeMs on pause for persistent highlight)
   const [activePlaySegId, setActivePlaySegId] = useState<string | null>(null);
   const [activeTimeMs, setActiveTimeMs] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [isPausingBetween, setIsPausingBetween] = useState<boolean>(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1.0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const timerRef = useRef<number | null>(null);
+  const pauseTimerRef = useRef<number | null>(null);
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const castPillRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const castPopoverRef = useRef<HTMLDivElement | null>(null);
   const castAddPopoverRef = useRef<HTMLDivElement | null>(null);
+  const projectRulesPopoverRef = useRef<HTMLDivElement | null>(null);
   const speakerMenuRef = useRef<HTMLDivElement | null>(null);
   const [draftSpeed, setDraftSpeed] = useState<number>(1.0);
   const [draftEmotion, setDraftEmotion] = useState<string>("");
@@ -249,6 +316,9 @@ export function Workbench({
   const [castDraftInstruct, setCastDraftInstruct] = useState<string>("");
   const [castRenameDraft, setCastRenameDraft] = useState<string>("");
   const [castAddPopover, setCastAddPopover] = useState<{ x: number; y: number } | null>(null);
+  const [projectRulesPopover, setProjectRulesPopover] = useState<{ x: number; y: number } | null>(null);
+  const [projDictTerm, setProjDictTerm] = useState<string>("");
+  const [projDictSpoken, setProjDictSpoken] = useState<string>("");
   const [newSpeakerName, setNewSpeakerName] = useState<string>("");
   const [newSpeakerVoiceId, setNewSpeakerVoiceId] = useState<string>(voices[0]?.id ?? "");
   const [speakerMenu, setSpeakerMenu] = useState<{
@@ -300,6 +370,7 @@ export function Workbench({
       setCastDraftInstruct(assignment?.instruct ?? "");
       setCastRenameDraft(speaker);
       setCastAddPopover(null);
+      setProjectRulesPopover(null);
       setSpeakerMenu(null);
       setPopoverState(null);
       setCastPopover({ speaker, x, y });
@@ -308,7 +379,7 @@ export function Workbench({
   );
 
   useEffect(() => {
-    if (!castPopover && !castAddPopover && !speakerMenu) return;
+    if (!castPopover && !castAddPopover && !projectRulesPopover && !speakerMenu) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
@@ -331,6 +402,15 @@ export function Workbench({
         }
         setCastAddPopover(null);
       }
+      if (projectRulesPopover) {
+        if (
+          projectRulesPopoverRef.current?.contains(target) ||
+          target.closest('[data-testid="project-rules-btn"]')
+        ) {
+          return;
+        }
+        setProjectRulesPopover(null);
+      }
       if (speakerMenu) {
         if (
           speakerMenuRef.current?.contains(target) ||
@@ -343,7 +423,7 @@ export function Workbench({
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [castPopover, castAddPopover, speakerMenu]);
+  }, [castPopover, castAddPopover, projectRulesPopover, speakerMenu]);
 
   useEffect(() => {
     if (!castPopover) return;
@@ -422,6 +502,11 @@ export function Workbench({
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    if (pauseTimerRef.current !== null) {
+      window.clearTimeout(pauseTimerRef.current);
+      pauseTimerRef.current = null;
+    }
+    setIsPausingBetween(false);
     if (audioRef.current) {
       audioRef.current.pause();
     }
@@ -441,9 +526,25 @@ export function Workbench({
       setIsPlaying(true);
 
       const advanceQueue = () => {
+        if (timerRef.current !== null) {
+          window.clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
         const idx = readyCards.findIndex((c) => c.id === segId);
         if (idx >= 0 && idx + 1 < readyCards.length) {
-          void startSegmentPlayback(readyCards[idx + 1].id, 0);
+          const pauseMs = Math.max(0, card.directives.pauseAfterMs ?? snapshot.config.defaultPauseMs ?? 0);
+          const nextSegId = readyCards[idx + 1].id;
+          if (pauseMs > 0) {
+            setIsPausingBetween(true);
+            const waitMs = Math.max(1, Math.round(pauseMs / playbackRate));
+            pauseTimerRef.current = window.setTimeout(() => {
+              pauseTimerRef.current = null;
+              setIsPausingBetween(false);
+              void startSegmentPlayback(nextSegId, 0);
+            }, waitMs);
+          } else {
+            void startSegmentPlayback(nextSegId, 0);
+          }
         } else {
           stopPlaybackTimers();
           setIsPlaying(false);
@@ -487,7 +588,15 @@ export function Workbench({
         }
       }, 60);
     },
-    [snapshot.cards, snapshot.projectDirectory, readyCards, playbackRate, onReadAudioDataUrl, stopPlaybackTimers],
+    [
+      snapshot.cards,
+      snapshot.config.defaultPauseMs,
+      snapshot.projectDirectory,
+      readyCards,
+      playbackRate,
+      onReadAudioDataUrl,
+      stopPlaybackTimers,
+    ],
   );
 
   const togglePlayPause = useCallback(() => {
@@ -544,6 +653,7 @@ export function Workbench({
         setPopoverState(null);
         setCastPopover(null);
         setCastAddPopover(null);
+        setProjectRulesPopover(null);
         setSpeakerMenu(null);
         setExportOpen(false);
         setEditingSegId(null);
@@ -583,6 +693,103 @@ export function Workbench({
     return sum;
   }, [readyCards, activePlaySegId, activeTimeMs]);
 
+  const openPronPopoverAt = useCallback(
+    (rect: DOMRect, next: PronPopoverPayload) => {
+      const popW = 368;
+      const popH = 248;
+      const x = Math.max(16, Math.min(window.innerWidth - popW - 16, rect.left));
+      const y =
+        rect.bottom + 8 + popH > window.innerHeight
+          ? Math.max(16, rect.top - popH - 8)
+          : rect.bottom + 8;
+      setCastPopover(null);
+      setCastAddPopover(null);
+      setProjectRulesPopover(null);
+      setSpeakerMenu(null);
+      setPopoverState({ ...next, x, y });
+    },
+    [],
+  );
+
+  const handleSegmentTextMouseUp = useCallback(
+    (e: MouseEvent<HTMLDivElement>, card: SegmentCardDto) => {
+      const container = e.currentTarget;
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
+        return;
+      }
+      const selectedRaw = range.toString();
+      if (!selectedRaw || selectedRaw.includes("\n") || selectedRaw.includes("\r")) {
+        return;
+      }
+      const rawChars = Array.from(selectedRaw);
+      let lead = 0;
+      while (lead < rawChars.length && /\s/.test(rawChars[lead])) lead += 1;
+      let trail = 0;
+      while (trail < rawChars.length - lead && /\s/.test(rawChars[rawChars.length - 1 - trail])) {
+        trail += 1;
+      }
+      const trimmedChars = rawChars.slice(lead, rawChars.length - trail);
+      const trimmed = trimmedChars.join("");
+      if (
+        trimmedChars.length < 1 ||
+        trimmedChars.length > 24 ||
+        trimmed.includes("]") ||
+        trimmed.includes("|")
+      ) {
+        return;
+      }
+
+      const rawStart = codePointOffsetInContainer(container, range.startContainer, range.startOffset);
+      const rawEnd = codePointOffsetInContainer(container, range.endContainer, range.endOffset);
+      const displayCharStart = rawStart + lead;
+      const displayCharEnd = rawEnd - trail;
+      if (displayCharStart >= displayCharEnd) return;
+
+      const exactSpan = card.pronunciation.spans.find(
+        (s) =>
+          s.source !== "plain" &&
+          s.displayCharStart === displayCharStart &&
+          s.displayCharEnd === displayCharEnd,
+      );
+      const rangeRect = range.getBoundingClientRect();
+      const rect =
+        rangeRect.width === 0 && rangeRect.height === 0
+          ? container.getBoundingClientRect()
+          : rangeRect;
+
+      setSelectedSegId(card.id);
+      if (exactSpan) {
+        const badge = badgeForSpan(exactSpan);
+        openPronPopoverAt(rect, {
+          mode: "span",
+          segmentId: card.id,
+          span: exactSpan,
+          display: exactSpan.display,
+          badgeLabel: badge.label,
+          badgeTone: badge.tone,
+          draft: exactSpan.spoken,
+        });
+      } else {
+        openPronPopoverAt(rect, {
+          mode: "selection",
+          segmentId: card.id,
+          displayCharStart,
+          displayCharEnd,
+          display: trimmed,
+          badgeLabel: "划词读法",
+          badgeTone: "amber",
+          draft: trimmed,
+        });
+      }
+    },
+    [openPronPopoverAt],
+  );
+
   const renderCardText = (card: SegmentCardDto) => {
     const take = selectedTakeOf(card);
     const showHighlight = activePlaySegId === card.id && take !== null && (isPlaying || activeTimeMs > 0);
@@ -591,6 +798,7 @@ export function Workbench({
     return (
       <div
         className="segment-text"
+        onMouseUp={(e) => handleSegmentTextMouseUp(e, card)}
         onDoubleClick={() => {
           setEditingSegId(card.id);
           setEditDraft(card.spokenText);
@@ -605,15 +813,16 @@ export function Workbench({
             if (!hlRange || hlRange[1] <= sStart || hlRange[0] >= sEnd) {
               return span.display;
             }
+            const chars = Array.from(span.display);
             const relStart = Math.max(0, hlRange[0] - sStart);
-            const relEnd = Math.min(span.display.length, hlRange[1] - sStart);
+            const relEnd = Math.min(chars.length, hlRange[1] - sStart);
             return (
               <>
-                {span.display.slice(0, relStart)}
+                {chars.slice(0, relStart).join("")}
                 <span className="word-active" data-testid={`word-active-${card.id}`}>
-                  {span.display.slice(relStart, relEnd)}
+                  {chars.slice(relStart, relEnd).join("")}
                 </span>
-                {span.display.slice(relEnd)}
+                {chars.slice(relEnd).join("")}
               </>
             );
           };
@@ -622,30 +831,38 @@ export function Workbench({
             return <span key={span.id}>{renderSlice()}</span>;
           }
 
+          const tokenClass =
+            span.source === "inlineOverride"
+              ? "override"
+              : span.source === "projectDictionary"
+                ? "project"
+                : "";
+
           return (
             <span
               key={span.id}
               role="button"
               tabIndex={0}
-              className={`pron-token ${span.source === "inlineOverride" ? "override" : ""}`}
+              className={`pron-token ${tokenClass}`}
               title={`实际朗读：${span.spoken}（点击微调）`}
+              data-source={span.source}
               data-testid={`pron-token-${card.id}-${span.id}`}
               onClick={(e) => {
+                const sel = window.getSelection();
+                if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+                  return;
+                }
                 e.stopPropagation();
                 setSelectedSegId(card.id);
                 const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                const popW = 348;
-                const popH = 230;
-                const x = Math.max(16, Math.min(window.innerWidth - popW - 16, rect.left));
-                const y =
-                  rect.bottom + 8 + popH > window.innerHeight
-                    ? Math.max(16, rect.top - popH - 8)
-                    : rect.bottom + 8;
-                setPopoverState({
+                const badge = badgeForSpan(span);
+                openPronPopoverAt(rect, {
+                  mode: "span",
                   segmentId: card.id,
                   span,
-                  x,
-                  y,
+                  display: span.display,
+                  badgeLabel: badge.label,
+                  badgeTone: badge.tone,
                   draft: span.spoken,
                 });
               }}
@@ -897,35 +1114,78 @@ export function Workbench({
               })}
             </div>
 
-            <button
-              type="button"
-              className="btn-secondary cast-add-btn"
-              onClick={(e) => {
-                if (castAddPopover) {
-                  setCastAddPopover(null);
-                  return;
-                }
-                const rect = e.currentTarget.getBoundingClientRect();
-                const popW = 280;
-                const x = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.right - popW));
-                const y = rect.bottom + 8;
-                setNewSpeakerName("");
-                setNewSpeakerVoiceId(voices[0]?.id ?? "");
-                setCastPopover(null);
-                setSpeakerMenu(null);
-                setPopoverState(null);
-                setCastAddPopover({ x, y });
-              }}
-              data-testid="cast-add-btn"
-            >
-              <Plus size={12} />
-              <span>新建角色</span>
-            </button>
+            <div className="cast-strip-actions">
+              {(() => {
+                const projPron = snapshot.config.pronunciation;
+                const entryCount = projPron?.entries.length ?? 0;
+                const hasRuleOverride = projPron?.autoRulesOverride != null;
+                const badgeCount = entryCount + (hasRuleOverride ? 1 : 0);
+                return (
+                  <button
+                    type="button"
+                    className={`btn-secondary cast-add-btn ${projectRulesPopover ? "active" : ""}`}
+                    onClick={(e) => {
+                      if (projectRulesPopover) {
+                        setProjectRulesPopover(null);
+                        return;
+                      }
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const popW = 368;
+                      const popH = 420;
+                      const x = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.right - popW));
+                      const y =
+                        rect.bottom + 8 + popH > window.innerHeight
+                          ? Math.max(12, rect.top - popH - 8)
+                          : rect.bottom + 8;
+                      setCastPopover(null);
+                      setCastAddPopover(null);
+                      setSpeakerMenu(null);
+                      setPopoverState(null);
+                      setProjectRulesPopover({ x, y });
+                    }}
+                    data-testid="project-rules-btn"
+                  >
+                    <BookOpen size={12} />
+                    <span>项目读法</span>
+                    {badgeCount > 0 && (
+                      <span className="cast-pill-override" data-testid="project-rules-badge">
+                        {entryCount > 0 ? entryCount : "自定义"}
+                      </span>
+                    )}
+                  </button>
+                );
+              })()}
+
+              <button
+                type="button"
+                className="btn-secondary cast-add-btn"
+                onClick={(e) => {
+                  if (castAddPopover) {
+                    setCastAddPopover(null);
+                    return;
+                  }
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const popW = 280;
+                  const x = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.right - popW));
+                  const y = rect.bottom + 8;
+                  setNewSpeakerName("");
+                  setNewSpeakerVoiceId(voices[0]?.id ?? "");
+                  setCastPopover(null);
+                  setProjectRulesPopover(null);
+                  setSpeakerMenu(null);
+                  setPopoverState(null);
+                  setCastAddPopover({ x, y });
+                }}
+                data-testid="cast-add-btn"
+              >
+                <Plus size={12} />
+                <span>新建角色</span>
+              </button>
+            </div>
           </div>
 
           {mode === "script" ? (
             <>
-              {/* Filter Triage Strip */}
               <div className="filter-strip" data-testid="filter-strip">
                 <div className="filter-pills">
                   <button
@@ -953,10 +1213,9 @@ export function Workbench({
                     <span className="filter-pill-count">{snapshot.qcWarningCount}</span>
                   </button>
                 </div>
-                <span className="filter-hint">点击虚线词微调读法 · Space 试听</span>
+                <span className="filter-hint">划词或点击虚线词微调读法 · Space 试听</span>
               </div>
 
-              {/* Bear Editorial Script Stream */}
               <div className="script-scroll" data-testid="script-scroll">
                 <div className="script-column">
                   {groupedChapters.map((group) => {
@@ -979,10 +1238,9 @@ export function Workbench({
                           const take = selectedTakeOf(card);
                           const speakerColor = SPEAKER_COLORS[card.speakerColorIndex % SPEAKER_COLORS.length];
                           const isCardRendering = isRendering && (renderingSegId === null || renderingSegId === card.id);
-                          const playFraction =
-                            isHighlightedCard && take && take.durationMs > 0
-                              ? Math.max(0, Math.min(1, activeTimeMs / take.durationMs))
-                              : 0;
+                          const hasCustomPause =
+                            card.directives.pauseAfterMs != null &&
+                            card.directives.pauseAfterMs !== snapshot.config.defaultPauseMs;
 
                           return (
                             <div
@@ -1003,6 +1261,50 @@ export function Workbench({
                               data-testid={`segment-row-${card.id}`}
                             >
                               <div className="segment-play-bar" />
+                              <div className="segment-gutter">
+                                {take ? (
+                                  <button
+                                    type="button"
+                                    className={`circle-play-btn ${isActivelyPlaying ? "active" : ""}`}
+                                    title={isActivelyPlaying ? "暂停" : "试听此句"}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (isActivelyPlaying) {
+                                        stopPlaybackTimers();
+                                        setIsPlaying(false);
+                                      } else {
+                                        void startSegmentPlayback(
+                                          card.id,
+                                          isHighlightedCard && activeTimeMs < take.durationMs - 80
+                                            ? activeTimeMs
+                                            : 0,
+                                        );
+                                      }
+                                    }}
+                                    data-testid={`seg-play-${card.id}`}
+                                  >
+                                    {isActivelyPlaying ? (
+                                      <Pause size={10.5} />
+                                    ) : (
+                                      <Play size={10.5} style={{ marginLeft: 1 }} />
+                                    )}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="circle-play-btn render-action"
+                                    title={isCardRendering ? "正在合成..." : "合成此句"}
+                                    disabled={isCardRendering || card.syncState.kind === "unmappedSpeaker"}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void onRender(card.id, false);
+                                    }}
+                                    data-testid={`seg-render-single-${card.id}`}
+                                  >
+                                    <Sparkles size={11} />
+                                  </button>
+                                )}
+                              </div>
                               <div className="segment-content">
                                 <div className="segment-meta">
                                   <button
@@ -1027,6 +1329,7 @@ export function Workbench({
                                       setQuickSpeakerDraft("");
                                       setCastPopover(null);
                                       setCastAddPopover(null);
+                                      setProjectRulesPopover(null);
                                       setPopoverState(null);
                                       setSpeakerMenu({
                                         segmentId: card.id,
@@ -1047,8 +1350,6 @@ export function Workbench({
                                     <ChevronDown size={11} style={{ opacity: 0.65 }} />
                                   </button>
 
-                                  <span className="seg-id-mono">{card.id}</span>
-
                                   {isActivelyPlaying && (
                                     <span className="eq-bars" aria-label="播放中">
                                       <span className="eq-bar" />
@@ -1057,8 +1358,12 @@ export function Workbench({
                                     </span>
                                   )}
 
-                                  {card.directives.pauseAfterMs ? (
-                                    <span className="seg-directive-hint">停顿 {card.directives.pauseAfterMs}ms</span>
+                                  {hasCustomPause ? (
+                                    <span className="seg-directive-hint">
+                                      {card.directives.pauseAfterMs === 0
+                                        ? "无停顿"
+                                        : `停顿 ${card.directives.pauseAfterMs}ms`}
+                                    </span>
                                   ) : null}
                                   {card.directives.speed && Math.abs(card.directives.speed - 1) > 0.01 ? (
                                     <span className="seg-directive-hint">{card.directives.speed.toFixed(2)}x</span>
@@ -1084,8 +1389,12 @@ export function Workbench({
                                   )}
 
                                   <div className="segment-meta-right">
+                                    {take && (
+                                      <span className="duration-mono">{(take.durationMs / 1000).toFixed(1)}s</span>
+                                    )}
                                     <button
-                                      className="icon-mini-btn"
+                                      type="button"
+                                      className="icon-mini-btn seg-edit-btn"
                                       title="编辑本段台词"
                                       onClick={(e) => {
                                         e.stopPropagation();
@@ -1138,72 +1447,6 @@ export function Workbench({
                                   </div>
                                 ) : (
                                   renderCardText(card)
-                                )}
-
-                                {take ? (
-                                  <div className="inline-audio-strip">
-                                    <button
-                                      className={`circle-play-btn ${isActivelyPlaying ? "active" : ""}`}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        if (isActivelyPlaying) {
-                                          stopPlaybackTimers();
-                                          setIsPlaying(false);
-                                        } else {
-                                          void startSegmentPlayback(
-                                            card.id,
-                                            isHighlightedCard && activeTimeMs < take.durationMs - 80
-                                              ? activeTimeMs
-                                              : 0,
-                                          );
-                                        }
-                                      }}
-                                      data-testid={`seg-play-${card.id}`}
-                                    >
-                                      {isActivelyPlaying ? <Pause size={10.5} /> : <Play size={10.5} />}
-                                    </button>
-
-                                    <div
-                                      className="waveform-bars"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        const rect = e.currentTarget.getBoundingClientRect();
-                                        const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                                        void startSegmentPlayback(card.id, Math.round(frac * take.durationMs));
-                                      }}
-                                    >
-                                      {(card.waveformPeaks.length > 0 ? card.waveformPeaks : Array(36).fill(0.35)).map(
-                                        (p, idx, arr) => (
-                                          <div
-                                            key={idx}
-                                            className={`waveform-bar ${
-                                              isHighlightedCard && idx / arr.length <= playFraction ? "played" : ""
-                                            }`}
-                                            style={{ height: `${Math.round(Math.max(0.18, p) * 100)}%` }}
-                                          />
-                                        ),
-                                      )}
-                                    </div>
-
-                                    <span className="duration-mono">{(take.durationMs / 1000).toFixed(1)}s</span>
-                                    <span className="take-chip">{take.id}</span>
-                                  </div>
-                                ) : (
-                                  <div className="inline-audio-strip">
-                                    <button
-                                      className="btn-secondary"
-                                      style={{ height: 24, padding: "0 9px", fontSize: 11.5 }}
-                                      disabled={isCardRendering || card.syncState.kind === "unmappedSpeaker"}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void onRender(card.id, false);
-                                      }}
-                                      data-testid={`seg-render-single-${card.id}`}
-                                    >
-                                      <Sparkles size={11.5} />
-                                      <span>{isCardRendering ? "正在合成..." : "合成此句"}</span>
-                                    </button>
-                                  </div>
                                 )}
                               </div>
                             </div>
@@ -1272,6 +1515,12 @@ export function Workbench({
                       {formatClock(globalPlayMs)} / {formatClock(totalReadyDurationMs)}
                     </div>
                   </div>
+
+                  {isPausingBetween && (
+                    <span className="dock-pause-indicator" data-testid="dock-pause-indicator">
+                      停顿中
+                    </span>
+                  )}
 
                   <div className="dock-timeline" data-testid="dock-timeline">
                     {readyCards.map((c) => {
@@ -1467,7 +1716,6 @@ export function Workbench({
               })()}
             </div>
 
-            {/* 3. Take History & A/B Compare Card */}
             <div className="inspector-card">
               <div className="card-title-row">
                 <span>多版本抽卡对比</span>
@@ -1475,6 +1723,66 @@ export function Workbench({
                   [ / ] 切换
                 </span>
               </div>
+
+              {selectedTake && (() => {
+                const isSelectedPlaying = activePlaySegId === selectedCard.id && isPlaying;
+                const isSelectedActive = activePlaySegId === selectedCard.id;
+                const playFraction =
+                  isSelectedActive && selectedTake.durationMs > 0
+                    ? Math.max(0, Math.min(1, activeTimeMs / selectedTake.durationMs))
+                    : 0;
+                const peaks =
+                  selectedCard.waveformPeaks.length > 0
+                    ? selectedCard.waveformPeaks
+                    : Array(48).fill(0.35);
+                return (
+                  <div className="inspector-waveform-box" data-testid="inspector-waveform">
+                    <button
+                      type="button"
+                      className={`circle-play-btn ${isSelectedPlaying ? "active" : ""}`}
+                      title={isSelectedPlaying ? "暂停" : "试听当前版本"}
+                      onClick={() => {
+                        if (isSelectedPlaying) {
+                          stopPlaybackTimers();
+                          setIsPlaying(false);
+                        } else {
+                          void startSegmentPlayback(
+                            selectedCard.id,
+                            isSelectedActive && activeTimeMs < selectedTake.durationMs - 80
+                              ? activeTimeMs
+                              : 0,
+                          );
+                        }
+                      }}
+                      data-testid="inspector-play-btn"
+                    >
+                      {isSelectedPlaying ? <Pause size={10.5} /> : <Play size={10.5} style={{ marginLeft: 1 }} />}
+                    </button>
+
+                    <div
+                      className="waveform-bars"
+                      onClick={(e) => {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                        void startSegmentPlayback(selectedCard.id, Math.round(frac * selectedTake.durationMs));
+                      }}
+                      data-testid="inspector-waveform-bars"
+                    >
+                      {peaks.map((p, idx, arr) => (
+                        <div
+                          key={idx}
+                          className={`waveform-bar ${
+                            isSelectedActive && idx / arr.length <= playFraction ? "played" : ""
+                          }`}
+                          style={{ height: `${Math.round(Math.max(0.18, p) * 100)}%` }}
+                        />
+                      ))}
+                    </div>
+
+                    <span className="duration-mono">{(selectedTake.durationMs / 1000).toFixed(1)}s</span>
+                  </div>
+                );
+              })()}
 
               {selectedCard.takes.length === 0 ? (
                 <div style={{ fontSize: 12, color: "var(--text-tertiary)" }}>本句尚未生成音频版本。</div>
@@ -1722,95 +2030,300 @@ export function Workbench({
         )}
       </div>
 
-      {/* Floating Pronunciation Popover */}
-      {popoverState && (
-        <>
-          <div
-            style={{ position: "fixed", inset: 0, zIndex: 75 }}
-            onClick={() => setPopoverState(null)}
-          />
-          <div
-            className="pron-popover"
-            style={{ left: popoverState.x, top: popoverState.y }}
-            data-testid="pron-popover"
-          >
-            <div className="card-title-row">
-              <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <span style={{ fontFamily: "var(--font-mono)", fontSize: 13 }}>{popoverState.span.display}</span>
-                <span className={`pill-badge ${popoverState.span.source === "inlineOverride" ? "amber" : "teal"}`}>
-                  {popoverState.span.ruleName || "读法规则"}
-                </span>
-              </span>
-              <button className="icon-mini-btn" onClick={() => setPopoverState(null)}>
-                <X size={13} />
-              </button>
-            </div>
-
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {buildPronunciationCandidates(popoverState.span).map((cand) => (
-                <button
-                  key={cand}
-                  className={`filter-pill ${popoverState.draft === cand ? "active" : ""}`}
-                  onClick={() => setPopoverState({ ...popoverState, draft: cand })}
-                  data-testid={`pron-cand-${cand}`}
-                >
-                  {cand}
-                </button>
-              ))}
-            </div>
-
-            <input
-              className="field-input"
-              value={popoverState.draft}
-              onChange={(e) => setPopoverState({ ...popoverState, draft: e.target.value })}
-              placeholder="输入自定义中文读法"
-              data-testid="pron-popover-input"
+      {popoverState && (() => {
+        const candidates = buildPronunciationCandidates(popoverState.display, popoverState.draft);
+        const showCandidates = popoverState.mode === "span" || candidates.length > 1;
+        const cleanDraft = popoverState.draft.trim();
+        return (
+          <>
+            <div
+              style={{ position: "fixed", inset: 0, zIndex: 75 }}
+              onClick={() => setPopoverState(null)}
             />
+            <div
+              className="pron-popover"
+              style={{ left: popoverState.x, top: popoverState.y }}
+              data-testid="pron-popover"
+            >
+              <div className="card-title-row">
+                <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  <span
+                    style={{
+                      fontFamily: "var(--font-mono)",
+                      fontSize: 13,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                    data-testid="pron-popover-term"
+                  >
+                    {popoverState.display}
+                  </span>
+                  <span className={`pill-badge ${popoverState.badgeTone}`}>
+                    {popoverState.badgeLabel}
+                  </span>
+                </span>
+                <button className="icon-mini-btn" onClick={() => setPopoverState(null)}>
+                  <X size={13} />
+                </button>
+              </div>
 
-            <div style={{ display: "flex", gap: 6 }}>
-              <button
-                className="btn-primary"
-                style={{ flex: 1, justifyContent: "center" }}
-                disabled={!popoverState.draft.trim()}
-                onClick={async () => {
-                  await onApplyInlineOverride(
-                    popoverState.segmentId,
-                    popoverState.span,
-                    popoverState.draft.trim(),
-                  );
-                  setPopoverState(null);
-                }}
-                data-testid="pron-apply-inline"
-              >
-                仅改本句
-              </button>
-              <button
-                className="btn-secondary"
-                disabled={!popoverState.draft.trim()}
-                onClick={async () => {
-                  await onAddGlobalPronunciation(popoverState.span.display, popoverState.draft.trim());
-                  setPopoverState(null);
-                }}
-                data-testid="pron-add-global"
-              >
-                加入全局词典
-              </button>
-              {popoverState.span.source === "inlineOverride" && (
+              {showCandidates && candidates.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {candidates.map((cand) => (
+                    <button
+                      key={cand}
+                      className={`filter-pill ${popoverState.draft === cand ? "active" : ""}`}
+                      onClick={() => setPopoverState({ ...popoverState, draft: cand })}
+                      data-testid={`pron-cand-${cand}`}
+                    >
+                      {cand}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <input
+                className="field-input"
+                value={popoverState.draft}
+                onChange={(e) => setPopoverState({ ...popoverState, draft: e.target.value })}
+                placeholder="输入自定义中文读法"
+                autoFocus
+                data-testid="pron-popover-input"
+              />
+
+              <div className="pron-popover-actions">
                 <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ flex: 1, justifyContent: "center" }}
+                  disabled={!cleanDraft}
+                  onClick={async () => {
+                    if (popoverState.mode === "span") {
+                      await onApplyInlineOverride(popoverState.segmentId, popoverState.span, cleanDraft);
+                    } else {
+                      await onApplyInlineOverrideRange(
+                        popoverState.segmentId,
+                        popoverState.displayCharStart,
+                        popoverState.displayCharEnd,
+                        cleanDraft,
+                      );
+                    }
+                    window.getSelection()?.removeAllRanges();
+                    setPopoverState(null);
+                  }}
+                  data-testid="pron-apply-inline"
+                >
+                  仅本句
+                </button>
+                <button
+                  type="button"
                   className="btn-secondary"
+                  disabled={!cleanDraft}
+                  onClick={async () => {
+                    await onAddProjectPronunciationEntry(popoverState.display, cleanDraft);
+                    window.getSelection()?.removeAllRanges();
+                    setPopoverState(null);
+                  }}
+                  data-testid="pron-save-project"
+                >
+                  存本项目
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={!cleanDraft}
+                  onClick={async () => {
+                    await onAddGlobalPronunciation(popoverState.display, cleanDraft);
+                    window.getSelection()?.removeAllRanges();
+                    setPopoverState(null);
+                  }}
+                  data-testid="pron-save-global"
+                >
+                  存全局
+                </button>
+              </div>
+
+              {popoverState.mode === "span" && popoverState.span.source === "inlineOverride" && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ justifyContent: "center" }}
                   onClick={async () => {
                     await onRemoveInlineOverride(popoverState.segmentId, popoverState.span);
                     setPopoverState(null);
                   }}
                   data-testid="pron-reset"
                 >
-                  恢复默认
+                  <RotateCcw size={11.5} />
+                  <span>还原默认</span>
                 </button>
               )}
             </div>
+          </>
+        );
+      })()}
+
+      {projectRulesPopover && (() => {
+        const projPron = snapshot.config.pronunciation;
+        const projEntries = projPron?.entries ?? [];
+        const autoOverride = projPron?.autoRulesOverride ?? null;
+        return (
+          <div
+            ref={projectRulesPopoverRef}
+            className="pron-popover project-rules-popover"
+            style={{ left: projectRulesPopover.x, top: projectRulesPopover.y }}
+            data-testid="project-rules-popover"
+          >
+            <div className="card-title-row">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <BookOpen size={13} />
+                <span>项目专属读法</span>
+              </span>
+              <button className="icon-mini-btn" onClick={() => setProjectRulesPopover(null)}>
+                <X size={13} />
+              </button>
+            </div>
+
+            <div className="proj-rules-add-row">
+              <input
+                className="field-input"
+                style={{ width: 108, flexShrink: 0 }}
+                placeholder="原文"
+                value={projDictTerm}
+                onChange={(e) => setProjDictTerm(e.target.value)}
+                data-testid="proj-dict-term-input"
+              />
+              <input
+                className="field-input"
+                style={{ flex: 1, minWidth: 0 }}
+                placeholder="读法"
+                value={projDictSpoken}
+                onChange={(e) => setProjDictSpoken(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && projDictTerm.trim() && projDictSpoken.trim()) {
+                    void (async () => {
+                      await onAddProjectPronunciationEntry(projDictTerm.trim(), projDictSpoken.trim());
+                      setProjDictTerm("");
+                      setProjDictSpoken("");
+                    })();
+                  }
+                }}
+                data-testid="proj-dict-spoken-input"
+              />
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ padding: "5px 10px" }}
+                disabled={!projDictTerm.trim() || !projDictSpoken.trim()}
+                onClick={async () => {
+                  await onAddProjectPronunciationEntry(projDictTerm.trim(), projDictSpoken.trim());
+                  setProjDictTerm("");
+                  setProjDictSpoken("");
+                }}
+                data-testid="proj-dict-add-btn"
+              >
+                添加
+              </button>
+            </div>
+
+            {projEntries.length === 0 ? (
+              <div className="proj-rules-empty">
+                暂无项目专属词条，可在剧本中划词添加或在此录入。
+              </div>
+            ) : (
+              <div className="proj-rules-list">
+                {projEntries.map((entry) => (
+                  <div key={entry.id} className="proj-rules-entry" data-testid="proj-dict-entry">
+                    <div className="proj-rules-entry-main">
+                      <span className="proj-rules-term">{entry.term}</span>
+                      <span style={{ color: "var(--text-tertiary)", fontSize: 11 }}>→</span>
+                      <span className="proj-rules-spoken">{entry.spoken}</span>
+                      {entry.note && <span className="proj-rules-note">{entry.note}</span>}
+                    </div>
+                    <div className="proj-rules-entry-actions">
+                      <button
+                        type="button"
+                        className="text-reset-btn proj-promote-btn"
+                        title="移入全局词典"
+                        onClick={() => void onPromoteProjectPronunciationEntry(entry.id)}
+                        data-testid="promote-proj-entry"
+                        data-term={entry.term}
+                      >
+                        <ArrowUpRight size={11} />
+                        <span>落入全局</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-mini-btn"
+                        title="删除项目词条"
+                        onClick={() => void onDeleteProjectPronunciationEntry(entry.id)}
+                        data-testid="delete-proj-entry"
+                        data-term={entry.term}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="cast-divider" />
+
+            <label className="proj-rule-override-header">
+              <div>
+                <div style={{ fontSize: 12, fontWeight: 500 }}>覆盖全局自动规范化</div>
+                <div style={{ fontSize: 10.5, color: "var(--text-tertiary)", marginTop: 1 }}>
+                  {autoOverride ? "仅对当前项目生效" : "当前继承全局自动规则"}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={autoOverride !== null}
+                onChange={(e) => {
+                  if (e.target.checked) {
+                    void onUpdateProjectPronunciationRules({ ...globalAutoRules });
+                  } else {
+                    void onUpdateProjectPronunciationRules(null);
+                  }
+                }}
+                data-testid="proj-rule-override-toggle"
+              />
+            </label>
+
+            {autoOverride && (
+              <div className="proj-auto-rules-box">
+                {PRON_AUTO_RULE_ITEMS.map(({ key, title, example }, idx) => (
+                  <label
+                    key={key}
+                    className="proj-auto-rule-row"
+                    style={{ borderTop: idx > 0 ? "1px solid var(--border-subtle)" : "none" }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 11.5, fontWeight: 500 }}>{title}</div>
+                      <div style={{ fontSize: 10.5, fontFamily: "var(--font-mono)", color: "var(--status-teal)" }}>
+                        {example}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoOverride[key]}
+                      onChange={(e) =>
+                        void onUpdateProjectPronunciationRules({
+                          ...autoOverride,
+                          [key]: e.target.checked,
+                        })
+                      }
+                      data-testid={`proj-rule-toggle-${key}`}
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
           </div>
-        </>
-      )}
+        );
+      })()}
 
       {castPopover && (() => {
         const sp = castPopover.speaker;

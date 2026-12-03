@@ -121,8 +121,8 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
   test("4. Filter triage, top-surfaced QC alert card in Dark mode, and Take switching in Inspector", async ({ page }) => {
     await bootApp(page, 1440, 900);
 
-    // Verify thin studio waveform bars (<= 2.5px wide) on segment cards
-    const firstWaveBar = page.locator(".waveform-bar").first();
+    // Verify thin studio waveform bars (<= 2.5px wide) inside the right Inspector
+    const firstWaveBar = page.getByTestId("inspector").locator(".waveform-bar").first();
     const waveBarBox = await firstWaveBar.boundingBox();
     expect(waveBarBox).not.toBeNull();
     expect(waveBarBox!.width).toBeLessThanOrEqual(2.5);

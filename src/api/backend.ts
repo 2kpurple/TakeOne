@@ -14,10 +14,13 @@ import type {
   ModelInventoryEntry,
   ModelParamsUpdateResult,
   ProjectConfig,
+  ProjectPronunciationConfig,
+  PromotePronunciationResult,
   PronunciationAnalysis,
   PronunciationAutoRules,
   PronunciationConfig,
   PronunciationSpan,
+  PronunciationSpanSource,
   ScriptParseWarning,
   SegmentCardDto,
   SegmentDirectives,
@@ -76,11 +79,33 @@ export interface TakeOneBackend {
     span: PronunciationSpan,
     newSpoken: string,
   ): Promise<WorkbenchSnapshot>;
+  applyInlineOverrideRange(
+    projectId: string,
+    segmentId: string,
+    displayCharStart: number,
+    displayCharEnd: number,
+    newSpoken: string,
+  ): Promise<WorkbenchSnapshot>;
   removeInlineOverride(
     projectId: string,
     segmentId: string,
     span: PronunciationSpan,
   ): Promise<WorkbenchSnapshot>;
+  addProjectPronunciationEntry(
+    projectId: string,
+    term: string,
+    spoken: string,
+    note?: string,
+  ): Promise<WorkbenchSnapshot>;
+  deleteProjectPronunciationEntry(projectId: string, entryId: string): Promise<WorkbenchSnapshot>;
+  updateProjectPronunciationRules(
+    projectId: string,
+    autoRulesOverride: PronunciationAutoRules | null,
+  ): Promise<WorkbenchSnapshot>;
+  promoteProjectPronunciationEntry(
+    projectId: string,
+    entryId: string,
+  ): Promise<PromotePronunciationResult>;
   renderProject(
     projectId: string,
     onlySegmentId: string | null,
@@ -226,11 +251,55 @@ class TauriBackend implements TakeOneBackend {
       newSpoken,
     });
   }
+  applyInlineOverrideRange(
+    projectId: string,
+    segmentId: string,
+    displayCharStart: number,
+    displayCharEnd: number,
+    newSpoken: string,
+  ) {
+    return invoke<WorkbenchSnapshot>("apply_inline_override_range", {
+      projectId,
+      segmentId,
+      displayCharStart,
+      displayCharEnd,
+      newSpoken,
+    });
+  }
   removeInlineOverride(projectId: string, segmentId: string, span: PronunciationSpan) {
     return invoke<WorkbenchSnapshot>("remove_inline_override", {
       projectId,
       segmentId,
       span,
+    });
+  }
+  addProjectPronunciationEntry(projectId: string, term: string, spoken: string, note?: string) {
+    return invoke<WorkbenchSnapshot>("add_project_pronunciation_entry", {
+      projectId,
+      term,
+      spoken,
+      note: note ?? null,
+    });
+  }
+  deleteProjectPronunciationEntry(projectId: string, entryId: string) {
+    return invoke<WorkbenchSnapshot>("delete_project_pronunciation_entry", {
+      projectId,
+      entryId,
+    });
+  }
+  updateProjectPronunciationRules(
+    projectId: string,
+    autoRulesOverride: PronunciationAutoRules | null,
+  ) {
+    return invoke<WorkbenchSnapshot>("update_project_pronunciation_rules", {
+      projectId,
+      autoRulesOverride,
+    });
+  }
+  promoteProjectPronunciationEntry(projectId: string, entryId: string) {
+    return invoke<PromotePronunciationResult>("promote_project_pronunciation_entry", {
+      projectId,
+      entryId,
     });
   }
   renderProject(projectId: string, onlySegmentId: string | null, forceRetake: boolean) {
@@ -389,7 +458,10 @@ function decimalToCn(raw: string): string {
 export function analyzePronunciationLocal(
   rawText: string,
   config: PronunciationConfig,
+  projectPron?: ProjectPronunciationConfig,
 ): PronunciationAnalysis {
+  const effectiveAutoRules = projectPron?.autoRulesOverride ?? config.autoRules;
+  const projectEntries = projectPron?.entries ?? [];
   const spans: PronunciationSpan[] = [];
   let nextId = 0;
   let dispCursor = 0;
@@ -401,13 +473,29 @@ export function analyzePronunciationLocal(
       start: number;
       end: number;
       spoken: string;
-      source: "dictionary" | "autoRule";
+      source: Exclude<PronunciationSpanSource, "plain" | "inlineOverride">;
       ruleName: string;
       priority: number;
     };
     const cands: Cand[] = [];
-    const sorted = [...config.entries].sort((a, b) => b.term.length - a.term.length);
-    for (const e of sorted) {
+    const sortedProject = [...projectEntries].sort((a, b) => b.term.length - a.term.length);
+    for (const e of sortedProject) {
+      if (!e.term || !e.spoken) continue;
+      let idx = slice.indexOf(e.term);
+      while (idx !== -1) {
+        cands.push({
+          start: idx,
+          end: idx + e.term.length,
+          spoken: e.spoken,
+          source: "projectDictionary",
+          ruleName: e.note || "项目词典",
+          priority: 1,
+        });
+        idx = slice.indexOf(e.term, idx + e.term.length);
+      }
+    }
+    const sortedGlobal = [...config.entries].sort((a, b) => b.term.length - a.term.length);
+    for (const e of sortedGlobal) {
       if (!e.term || !e.spoken) continue;
       let idx = slice.indexOf(e.term);
       while (idx !== -1) {
@@ -417,12 +505,12 @@ export function analyzePronunciationLocal(
           spoken: e.spoken,
           source: "dictionary",
           ruleName: e.note || "全局词典",
-          priority: 1,
+          priority: 2,
         });
         idx = slice.indexOf(e.term, idx + e.term.length);
       }
     }
-    if (config.autoRules.versions) {
+    if (effectiveAutoRules.versions) {
       for (const m of slice.matchAll(/\bv\d+(?:\.\d+)+\b/gi)) {
         const txt = m[0];
         const spoken = `v ${txt
@@ -436,11 +524,11 @@ export function analyzePronunciationLocal(
           spoken,
           source: "autoRule",
           ruleName: "版本号",
-          priority: 2,
+          priority: 3,
         });
       }
     }
-    if (config.autoRules.percentages) {
+    if (effectiveAutoRules.percentages) {
       for (const m of slice.matchAll(/\d+(?:\.\d+)?%/g)) {
         const body = m[0].slice(0, -1);
         const spoken = `百分之${body.includes(".") ? decimalToCn(body) : intToCn(Number(body))}`;
@@ -450,11 +538,11 @@ export function analyzePronunciationLocal(
           spoken,
           source: "autoRule",
           ruleName: "百分比",
-          priority: 3,
+          priority: 4,
         });
       }
     }
-    if (config.autoRules.years) {
+    if (effectiveAutoRules.years) {
       for (const m of slice.matchAll(/\b(?:19|20)\d{2}(?=\s*年)/g)) {
         cands.push({
           start: m.index!,
@@ -462,11 +550,11 @@ export function analyzePronunciationLocal(
           spoken: digitsToCn(m[0]),
           source: "autoRule",
           ruleName: "年份",
-          priority: 4,
+          priority: 5,
         });
       }
     }
-    if (config.autoRules.decimals) {
+    if (effectiveAutoRules.decimals) {
       for (const m of slice.matchAll(/\b\d+\.\d+\b/g)) {
         cands.push({
           start: m.index!,
@@ -474,7 +562,7 @@ export function analyzePronunciationLocal(
           spoken: decimalToCn(m[0]),
           source: "autoRule",
           ruleName: "小数",
-          priority: 5,
+          priority: 6,
         });
       }
     }
@@ -482,7 +570,7 @@ export function analyzePronunciationLocal(
     const accepted: Cand[] = [];
     let occ = 0;
     for (const c of cands) {
-      if (c.start >= occ) {
+      if (c.start >= occ && c.end > c.start) {
         accepted.push(c);
         occ = c.end;
       }
@@ -491,6 +579,7 @@ export function analyzePronunciationLocal(
     for (const c of accepted) {
       if (c.start > pos) {
         const txt = slice.slice(pos, c.start);
+        const charLen = Array.from(txt).length;
         spans.push({
           id: nextId++,
           display: txt,
@@ -499,11 +588,12 @@ export function analyzePronunciationLocal(
           rawByteStart: baseOffset + pos,
           rawByteEnd: baseOffset + c.start,
           displayCharStart: dispCursor,
-          displayCharEnd: dispCursor + txt.length,
+          displayCharEnd: dispCursor + charLen,
         });
-        dispCursor += txt.length;
+        dispCursor += charLen;
       }
       const disp = slice.slice(c.start, c.end);
+      const charLen = Array.from(disp).length;
       spans.push({
         id: nextId++,
         display: disp,
@@ -513,13 +603,14 @@ export function analyzePronunciationLocal(
         rawByteStart: baseOffset + c.start,
         rawByteEnd: baseOffset + c.end,
         displayCharStart: dispCursor,
-        displayCharEnd: dispCursor + disp.length,
+        displayCharEnd: dispCursor + charLen,
       });
-      dispCursor += disp.length;
+      dispCursor += charLen;
       pos = c.end;
     }
     if (pos < slice.length) {
       const txt = slice.slice(pos);
+      const charLen = Array.from(txt).length;
       spans.push({
         id: nextId++,
         display: txt,
@@ -528,9 +619,9 @@ export function analyzePronunciationLocal(
         rawByteStart: baseOffset + pos,
         rawByteEnd: baseOffset + slice.length,
         displayCharStart: dispCursor,
-        displayCharEnd: dispCursor + txt.length,
+        displayCharEnd: dispCursor + charLen,
       });
-      dispCursor += txt.length;
+      dispCursor += charLen;
     }
   };
 
@@ -539,6 +630,7 @@ export function analyzePronunciationLocal(
     if (start > cursor) pushPlainWithRules(rawText.slice(cursor, start), cursor);
     const display = m[1];
     const spoken = m[2];
+    const charLen = Array.from(display).length;
     spans.push({
       id: nextId++,
       display,
@@ -548,9 +640,9 @@ export function analyzePronunciationLocal(
       rawByteStart: start,
       rawByteEnd: start + m[0].length,
       displayCharStart: dispCursor,
-      displayCharEnd: dispCursor + display.length,
+      displayCharEnd: dispCursor + charLen,
     });
-    dispCursor += display.length;
+    dispCursor += charLen;
     cursor = start + m[0].length;
   }
   if (cursor < rawText.length) pushPlainWithRules(rawText.slice(cursor), cursor);
@@ -560,6 +652,81 @@ export function analyzePronunciationLocal(
     displayText: spans.map((s) => s.display).join(""),
     spokenText: spans.map((s) => s.spoken).join(""),
   };
+}
+
+function mapDisplayCharToLocalIndex(
+  rawText: string,
+  span: PronunciationSpan,
+  displayCharPos: number,
+  isStart: boolean,
+): number | null {
+  if (span.rawByteStart > span.rawByteEnd || span.rawByteEnd > rawText.length) {
+    return null;
+  }
+  if (span.source === "inlineOverride") {
+    return isStart ? span.rawByteStart : span.rawByteEnd;
+  }
+  const localCharOffset = displayCharPos - span.displayCharStart;
+  if (localCharOffset < 0) return null;
+  const rawSlice = rawText.slice(span.rawByteStart, span.rawByteEnd);
+  const chars = Array.from(rawSlice);
+  if (localCharOffset > chars.length) return null;
+  const localUnitOffset = chars.slice(0, localCharOffset).join("").length;
+  return span.rawByteStart + localUnitOffset;
+}
+
+export function applyInlineOverrideRangeLocal(
+  rawText: string,
+  analysis: PronunciationAnalysis,
+  displayCharStart: number,
+  displayCharEnd: number,
+  newSpoken: string,
+): string | null {
+  const cleanSpoken = newSpoken.trim();
+  const displayChars = Array.from(analysis.displayText);
+  if (
+    !cleanSpoken ||
+    cleanSpoken.includes("]") ||
+    displayCharStart < 0 ||
+    displayCharStart >= displayCharEnd ||
+    displayCharEnd > displayChars.length
+  ) {
+    return null;
+  }
+
+  let effStart = displayCharStart;
+  let effEnd = displayCharEnd;
+  for (const span of analysis.spans) {
+    if (
+      span.source === "inlineOverride" &&
+      span.displayCharEnd > effStart &&
+      span.displayCharStart < effEnd
+    ) {
+      effStart = Math.min(effStart, span.displayCharStart);
+      effEnd = Math.max(effEnd, span.displayCharEnd);
+    }
+  }
+
+  const startSpan = analysis.spans.find(
+    (s) => s.displayCharStart <= effStart && effStart < s.displayCharEnd,
+  );
+  const endSpan = analysis.spans.find(
+    (s) => s.displayCharStart < effEnd && effEnd <= s.displayCharEnd,
+  );
+  if (!startSpan || !endSpan) return null;
+
+  const rawStart = mapDisplayCharToLocalIndex(rawText, startSpan, effStart, true);
+  const rawEnd = mapDisplayCharToLocalIndex(rawText, endSpan, effEnd, false);
+  if (rawStart === null || rawEnd === null || rawStart >= rawEnd || rawEnd > rawText.length) {
+    return null;
+  }
+
+  const selectedDisplay = displayChars.slice(effStart, effEnd).join("");
+  if (!selectedDisplay || selectedDisplay.includes("]") || selectedDisplay.includes("|")) {
+    return null;
+  }
+
+  return `${rawText.slice(0, rawStart)}[${selectedDisplay}|${cleanSpoken}]${rawText.slice(rawEnd)}`;
 }
 
 const DEFAULT_SPEAKER_NAME = "旁白";
@@ -676,6 +843,7 @@ function parseScriptMarkdown(
   markdown: string,
   defaultSpeaker: string,
   pronunciation: PronunciationConfig,
+  projectPron?: ProjectPronunciationConfig,
 ): { segments: ParsedFixtureSegment[]; warnings: ScriptParseWarning[] } {
   const segments: ParsedFixtureSegment[] = [];
   const warnings: ScriptParseWarning[] = [];
@@ -734,7 +902,7 @@ function parseScriptMarkdown(
       return;
     }
 
-    const analysis = analyzePronunciationLocal(spokenText, pronunciation);
+    const analysis = analyzePronunciationLocal(spokenText, pronunciation, projectPron);
     const index = segments.length;
     segments.push({
       id: `seg-${String(index + 1).padStart(3, "0")}`,
@@ -1173,6 +1341,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
       proj.rawScript,
       proj.config.defaultSpeaker,
       this.settings.pronunciation,
+      proj.config.pronunciation,
     );
     const unmappedSet = new Set<string>();
     const unmappedSpeakers: string[] = [];
@@ -1285,6 +1454,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
       },
       defaultPauseMs: 300,
       mastering: { enabled: true, trimSilence: true, fadeMs: 10, targetLUFS: -16 },
+      pronunciation: { autoRulesOverride: null, entries: [] },
       createdAt: "2026-12-02T09:00:00Z",
       updatedAt: "2026-12-02T09:10:00Z",
     };
@@ -1297,7 +1467,12 @@ class BrowserFixtureBackend implements TakeOneBackend {
       `[@主持人] ${raw3} [情绪 沉稳]\n\n` +
       `[@嘉宾] ${raw4}\n`;
 
-    const parsed = parseScriptMarkdown(rawScript, config.defaultSpeaker, this.settings.pronunciation);
+    const parsed = parseScriptMarkdown(
+      rawScript,
+      config.defaultSpeaker,
+      this.settings.pronunciation,
+      config.pronunciation,
+    );
     const fp1 = this.resolveSegmentVoice(config, parsed.segments[0])!.synthesisFingerprint;
     const fp2 = this.resolveSegmentVoice(config, parsed.segments[1])!.synthesisFingerprint;
     const fp3 = this.resolveSegmentVoice(config, parsed.segments[2])!.synthesisFingerprint;
@@ -1415,6 +1590,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
         },
         defaultPauseMs: 300,
         mastering: { enabled: true, trimSilence: true, fadeMs: 10, targetLUFS: -16 },
+        pronunciation: { autoRulesOverride: null, entries: [] },
         createdAt: "2026-12-01T08:00:00Z",
         updatedAt: "2026-12-01T08:00:00Z",
       },
@@ -1477,6 +1653,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
         cast,
         defaultPauseMs: 300,
         mastering: { enabled: true, trimSilence: true, fadeMs: 10, targetLUFS: -16 },
+        pronunciation: { autoRulesOverride: null, entries: [] },
         createdAt: now,
         updatedAt: now,
       },
@@ -1515,6 +1692,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
       proj.rawScript,
       proj.config.defaultSpeaker,
       this.settings.pronunciation,
+      proj.config.pronunciation,
     );
     let found = false;
     const drafts: FixtureSegmentDraft[] = parsed.segments.map((seg) => {
@@ -1549,6 +1727,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
       proj.rawScript,
       proj.config.defaultSpeaker,
       this.settings.pronunciation,
+      proj.config.pronunciation,
     );
     const lastSection = parsed.segments[parsed.segments.length - 1]?.sectionTitle ?? "新章节";
     const drafts: FixtureSegmentDraft[] = parsed.segments.map((seg) => ({
@@ -1574,6 +1753,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
       proj.rawScript,
       proj.config.defaultSpeaker,
       this.settings.pronunciation,
+      proj.config.pronunciation,
     );
     const drafts: FixtureSegmentDraft[] = parsed.segments
       .filter((seg) => seg.id !== segmentId)
@@ -1626,6 +1806,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
       proj.rawScript,
       proj.config.defaultSpeaker,
       this.settings.pronunciation,
+      proj.config.pronunciation,
     );
     if (
       cleanNew in proj.config.cast ||
@@ -1684,6 +1865,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
       proj.rawScript,
       proj.config.defaultSpeaker,
       this.settings.pronunciation,
+      proj.config.pronunciation,
     );
     if (parsed.segments.some((s) => s.speaker === cleanSpeaker)) {
       throw new Error(`角色 @${cleanSpeaker} 仍在剧本中使用，无法删除`);
@@ -1738,6 +1920,33 @@ class BrowserFixtureBackend implements TakeOneBackend {
     });
   }
 
+  async applyInlineOverrideRange(
+    projectId: string,
+    segmentId: string,
+    displayCharStart: number,
+    displayCharEnd: number,
+    newSpoken: string,
+  ) {
+    const snap = await this.loadProjectSnapshot(projectId);
+    const card = snap.cards.find((c) => c.id === segmentId);
+    if (!card) throw new Error(`找不到段落 ${segmentId}`);
+    const updated = applyInlineOverrideRangeLocal(
+      card.spokenText,
+      card.pronunciation,
+      displayCharStart,
+      displayCharEnd,
+      newSpoken,
+    );
+    if (!updated) throw new Error("无效的划词读法范围");
+    return this.updateSegment({
+      projectId,
+      segmentId,
+      speaker: card.speaker,
+      spokenText: updated,
+      directives: card.directives,
+    });
+  }
+
   async removeInlineOverride(projectId: string, segmentId: string, span: PronunciationSpan) {
     const snap = await this.loadProjectSnapshot(projectId);
     const card = snap.cards.find((c) => c.id === segmentId);
@@ -1755,12 +1964,93 @@ class BrowserFixtureBackend implements TakeOneBackend {
     });
   }
 
+  async addProjectPronunciationEntry(
+    projectId: string,
+    term: string,
+    spoken: string,
+    note?: string,
+  ) {
+    const proj = this.projects[projectId];
+    const cleanTerm = term.trim();
+    const cleanSpoken = spoken.trim();
+    const cleanNote = note?.trim() || null;
+    if (!cleanTerm || !cleanSpoken) throw new Error("原文与读法均不能为空");
+    const existing = proj.config.pronunciation.entries.find((e) => e.term.trim() === cleanTerm);
+    if (existing) {
+      existing.term = cleanTerm;
+      existing.spoken = cleanSpoken;
+      existing.note = cleanNote;
+    } else {
+      proj.config.pronunciation.entries.push({
+        id: `proj-entry-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        term: cleanTerm,
+        spoken: cleanSpoken,
+        note: cleanNote,
+      });
+    }
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
+  }
+
+  async deleteProjectPronunciationEntry(projectId: string, entryId: string) {
+    const proj = this.projects[projectId];
+    proj.config.pronunciation.entries = proj.config.pronunciation.entries.filter(
+      (e) => e.id !== entryId,
+    );
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
+  }
+
+  async updateProjectPronunciationRules(
+    projectId: string,
+    autoRulesOverride: PronunciationAutoRules | null,
+  ) {
+    const proj = this.projects[projectId];
+    proj.config.pronunciation.autoRulesOverride = autoRulesOverride
+      ? { ...autoRulesOverride }
+      : null;
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
+  }
+
+  async promoteProjectPronunciationEntry(
+    projectId: string,
+    entryId: string,
+  ): Promise<PromotePronunciationResult> {
+    const proj = this.projects[projectId];
+    const idx = proj.config.pronunciation.entries.findIndex((e) => e.id === entryId);
+    if (idx === -1) throw new Error(`项目词典词条 ${entryId} 不存在`);
+    const [entry] = proj.config.pronunciation.entries.splice(idx, 1);
+    const cleanTerm = entry.term.trim();
+    const cleanSpoken = entry.spoken.trim();
+    const cleanNote = entry.note?.trim() || null;
+    const existing = this.settings.pronunciation.entries.find((e) => e.term.trim() === cleanTerm);
+    if (existing) {
+      existing.term = cleanTerm;
+      existing.spoken = cleanSpoken;
+      existing.note = cleanNote;
+    } else {
+      this.settings.pronunciation.entries.push({
+        id: entry.id,
+        term: cleanTerm,
+        spoken: cleanSpoken,
+        note: cleanNote,
+      });
+    }
+    proj.config.updatedAt = new Date().toISOString();
+    return {
+      settings: structuredClone(this.settings),
+      snapshot: this.buildSnapshot(proj),
+    };
+  }
+
   async renderProject(projectId: string, onlySegmentId: string | null, forceRetake: boolean) {
     const proj = this.projects[projectId];
     const parsed = parseScriptMarkdown(
       proj.rawScript,
       proj.config.defaultSpeaker,
       this.settings.pronunciation,
+      proj.config.pronunciation,
     );
     const skippedUnmappedSpeakers: string[] = [];
     const skippedSet = new Set<string>();
@@ -1968,12 +2258,22 @@ class BrowserFixtureBackend implements TakeOneBackend {
   }
 
   async addPronunciationEntry(term: string, spoken: string, note?: string) {
-    this.settings.pronunciation.entries.push({
-      id: `entry-${Date.now()}`,
-      term: term.trim(),
-      spoken: spoken.trim(),
-      note: note?.trim() || null,
-    });
+    const cleanTerm = term.trim();
+    const cleanSpoken = spoken.trim();
+    const cleanNote = note?.trim() || null;
+    const existing = this.settings.pronunciation.entries.find((e) => e.term.trim() === cleanTerm);
+    if (existing) {
+      existing.term = cleanTerm;
+      existing.spoken = cleanSpoken;
+      existing.note = cleanNote;
+    } else {
+      this.settings.pronunciation.entries.push({
+        id: `entry-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        term: cleanTerm,
+        spoken: cleanSpoken,
+        note: cleanNote,
+      });
+    }
     return structuredClone(this.settings);
   }
 

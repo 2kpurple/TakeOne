@@ -57,9 +57,13 @@
   --status-red-soft: rgba(212, 59, 53, 0.10);
   --status-teal: #0F8482;
   --status-teal-soft: rgba(15, 132, 130, 0.10);
+  --status-indigo: #5E4AE3;
+  --status-indigo-soft: rgba(94, 74, 227, 0.10);
 
   --pron-rule-line: rgba(15, 132, 130, 0.68);
   --pron-rule-bg: rgba(15, 132, 130, 0.075);
+  --pron-project-line: rgba(94, 74, 227, 0.72);
+  --pron-project-bg: rgba(94, 74, 227, 0.085);
   --pron-override-line: rgba(197, 118, 10, 0.85);
   --pron-override-bg: rgba(197, 118, 10, 0.095);
 
@@ -111,9 +115,13 @@
   --status-red-soft: rgba(240, 99, 94, 0.15);
   --status-teal: #45C6C4;
   --status-teal-soft: rgba(69, 198, 196, 0.14);
+  --status-indigo: #9D8CFF;
+  --status-indigo-soft: rgba(157, 140, 255, 0.15);
 
   --pron-rule-line: rgba(69, 198, 196, 0.72);
   --pron-rule-bg: rgba(69, 198, 196, 0.10);
+  --pron-project-line: rgba(157, 140, 255, 0.78);
+  --pron-project-bg: rgba(157, 140, 255, 0.14);
   --pron-override-line: rgba(240, 163, 51, 0.88);
   --pron-override-bg: rgba(240, 163, 51, 0.14);
 
