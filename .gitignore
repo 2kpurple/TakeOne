@@ -1,0 +1,17 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Test & debug artifacts
+test-results/
+playwright-report/
+
+# Local audio.cpp runtime binaries & models
+.engine/
+
+# OS metadata
+.DS_Store
+Thumbs.db

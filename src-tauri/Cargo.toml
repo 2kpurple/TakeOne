@@ -1,0 +1,25 @@
+[package]
+name = "takeone-desktop"
+version = "0.2.0"
+edition = "2021"
+description = "TakeOne desktop voiceover and script studio powered by Tauri v2 and local audio.cpp"
+
+[lib]
+name = "takeone_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+takeone-core = { path = "../crates/takeone-core" }
+tauri = { version = "2", features = ["macos-private-api", "protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+window-vibrancy = "0.6"
+notify = "7"
+thiserror = "2"
+base64 = "0.22"

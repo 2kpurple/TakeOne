@@ -1,0 +1,284 @@
+export type CustomVoiceId =
+  | "aiden"
+  | "dylan"
+  | "eric"
+  | "ono_anna"
+  | "ryan"
+  | "serena"
+  | "sohee"
+  | "uncle_fu"
+  | "vivian";
+
+export type Qwen3TtsVariant = "base" | "customVoice" | "voiceDesign";
+export type ThemeAccent = "bear" | "things";
+export type AppearanceMode = "light" | "dark";
+export type StemExportMode = "none" | "perSegment" | "perSpeaker";
+export type ModelDownloadMirror = "modelscope" | "huggingface";
+
+export type VoiceSource =
+  | {
+      cloned: {
+        referenceAudioFile: string;
+        referenceText: string;
+        frozenFromDesign?: string | null;
+      };
+    }
+  | {
+      preset: {
+        voiceID: CustomVoiceId;
+        defaultInstruct?: string | null;
+      };
+    }
+  | {
+      designed: {
+        instruct: string;
+      };
+    };
+
+export interface VoiceProfile {
+  id: string;
+  displayName: string;
+  source: VoiceSource;
+  scope: "global" | "projectPrivate";
+  defaultSpeed: number;
+  language?: string | null;
+  notes?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CastAssignment {
+  voiceID: string;
+  speed?: number | null;
+  instruct?: string | null;
+}
+
+export interface MasteringConfig {
+  enabled: boolean;
+  trimSilence: boolean;
+  fadeMs: number;
+  targetLUFS: number;
+}
+
+export interface ProjectConfig {
+  schemaVersion: number;
+  id: string;
+  name: string;
+  defaultVoiceID: string;
+  cast: Record<string, CastAssignment>;
+  privateVoices: VoiceProfile[];
+  defaultPauseMs: number;
+  mastering: MasteringConfig;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PronunciationAutoRules {
+  decimals: boolean;
+  percentages: boolean;
+  versions: boolean;
+  years: boolean;
+}
+
+export interface PronunciationEntry {
+  id: string;
+  term: string;
+  spoken: string;
+  note?: string | null;
+}
+
+export interface PronunciationConfig {
+  autoRules: PronunciationAutoRules;
+  entries: PronunciationEntry[];
+}
+
+export type PronunciationSpanSource = "plain" | "inlineOverride" | "dictionary" | "autoRule";
+
+export interface PronunciationSpan {
+  id: number;
+  display: string;
+  spoken: string;
+  source: PronunciationSpanSource;
+  ruleName?: string | null;
+  rawByteStart: number;
+  rawByteEnd: number;
+  displayCharStart: number;
+  displayCharEnd: number;
+}
+
+export interface PronunciationAnalysis {
+  spans: PronunciationSpan[];
+  displayText: string;
+  spokenText: string;
+}
+
+export interface SegmentDirectives {
+  pauseAfterMs?: number | null;
+  speed?: number | null;
+  emotion?: string | null;
+}
+
+export interface SynthesisMetrics {
+  wallMs: number;
+  audioDurationMs: number;
+  rtf: number;
+}
+
+export type TakeSource =
+  | {
+      recordedOriginal: {
+        sourceAudioFile: string;
+        startMs: number;
+        endMs: number;
+      };
+    }
+  | {
+      synthesized: {
+        modelID: string;
+        voiceID: string;
+        seed: number;
+        metrics: SynthesisMetrics;
+      };
+    };
+
+export type QcWarning =
+  | { deadSilence: { peak: number } }
+  | { runawayDuration: { actualMs: number; expectedMaxMs: number } }
+  | { excessiveHeadSilence: { ms: number } }
+  | { excessiveTailSilence: { ms: number } }
+  | { lowWordCoverage: { ratio: number } };
+
+export interface TakeRecord {
+  id: string;
+  audioFile: string;
+  alignFile?: string | null;
+  durationMs: number;
+  source: TakeSource;
+  contentFingerprint: string;
+  qcWarnings: QcWarning[];
+  createdAt: string;
+}
+
+export interface AlignedWord {
+  word: string;
+  startMs: number;
+  endMs: number;
+}
+
+export type SegmentSyncState =
+  | { kind: "upToDate" }
+  | { kind: "stale" }
+  | { kind: "missing" }
+  | { kind: "unmappedSpeaker"; speaker: string };
+
+export interface SegmentCardDto {
+  id: string;
+  index: number;
+  sectionTitle?: string | null;
+  speaker?: string | null;
+  speakerColorIndex: number;
+  spokenText: string;
+  displayText: string;
+  resolvedTtsText: string;
+  directives: SegmentDirectives;
+  resolvedVoiceId?: string | null;
+  syncState: SegmentSyncState;
+  selectedTakeId?: string | null;
+  takes: TakeRecord[];
+  alignedWords: AlignedWord[];
+  waveformPeaks: number[];
+  hasQcWarnings: boolean;
+  pronunciation: PronunciationAnalysis;
+}
+
+export interface ScriptParseWarning {
+  kind: "invalidDirective" | "emptySegmentAfterStrippingDirectives";
+  line: number;
+  rawTag?: string;
+  reason?: string;
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  directory: string;
+  isExternalBookmark: boolean;
+  readyCount: number;
+  totalCount: number;
+  qcWarningCount: number;
+  updatedAt: string;
+}
+
+export interface WorkbenchSnapshot {
+  projectDirectory: string;
+  config: ProjectConfig;
+  rawScript: string;
+  cards: SegmentCardDto[];
+  parseWarnings: ScriptParseWarning[];
+  unmappedSpeakers: string[];
+  readyCount: number;
+  pendingCount: number;
+  qcWarningCount: number;
+  estimatedTotalDurationMs: number;
+  masterWavPath?: string | null;
+}
+
+export interface TakeOneSettings {
+  schemaVersion: number;
+  modelsDirectoryPath?: string | null;
+  downloadMirror: ModelDownloadMirror;
+  pronunciation: PronunciationConfig;
+  themeAccent?: string | null;
+  appearance?: string | null;
+}
+
+export type EngineStatus =
+  | { state: "stopped" }
+  | { state: "starting"; pid: number }
+  | { state: "ready"; port: number; backend: "metal" | "cuda" | "cpu"; loadedModel?: string | null }
+  | { state: "failed"; reason: string };
+
+export interface ModelInventoryEntry {
+  family: string;
+  packageId: string;
+  displayName: string;
+  format: string;
+  precision: string;
+  isDefault: boolean;
+  qwen3Variant?: Qwen3TtsVariant | null;
+  isInstalled: boolean;
+  sizeBytes?: number | null;
+  downloadFile?: string | null;
+  hfRepo?: string | null;
+  msRepo?: string | null;
+}
+
+export interface BootstrapPayload {
+  projects: ProjectSummary[];
+  voices: VoiceProfile[];
+  settings: TakeOneSettings;
+  engineStatus: EngineStatus;
+  models: ModelInventoryEntry[];
+  modelsDirectory: string;
+  isCustomModelsDirectory: boolean;
+  platform: string;
+}
+
+export interface ExportResult {
+  masterWavPath: string;
+  srtPath: string;
+  wordsJsonPath: string;
+  timelineJsonPath: string;
+  stemPaths: string[];
+  totalDurationMs: number;
+}
+
+export interface VoiceAuditionResult {
+  voiceId: string;
+  text: string;
+  spokenText: string;
+  audioPath: string;
+  durationMs: number;
+  waveformPeaks: number[];
+  seed: number;
+}

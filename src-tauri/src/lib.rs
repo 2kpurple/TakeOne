@@ -1,0 +1,738 @@
+use base64::Engine as _;
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::Mutex;
+
+use takeone_core::domain::{
+    CustomVoiceId, EngineStatus, MasteringConfig, ModelDownloadMirror, PronunciationAnalysis,
+    PronunciationAutoRules, PronunciationEntry, PronunciationNormalizer, PronunciationSpan,
+    SegmentDirectives, StemExportMode, TakeOneSettings, VoiceProfile,
+};
+use takeone_core::engine::{EngineLaunchConfig, LocalAudioEngine};
+use takeone_core::store::{
+    ExportResult, ModelInventoryEntry, ModelStore, ProjectOrchestrator, ProjectStore,
+    ProjectSummary, TakeOnePaths, VoiceAuditionResult, VoiceBankStore, WorkbenchSnapshot,
+};
+
+struct AppRuntime {
+    paths: Mutex<TakeOnePaths>,
+    engine: Arc<LocalAudioEngine>,
+    watcher: Mutex<Option<RecommendedWatcher>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapPayload {
+    projects: Vec<ProjectSummary>,
+    voices: Vec<VoiceProfile>,
+    settings: TakeOneSettings,
+    engine_status: EngineStatus,
+    models: Vec<ModelInventoryEntry>,
+    models_directory: String,
+    is_custom_models_directory: bool,
+    platform: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadProgressEvent {
+    package_id: String,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+fn map_err(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+async fn configure_engine_for_paths(paths: &TakeOnePaths, engine: &LocalAudioEngine) {
+    let model_store = ModelStore::new(paths.clone());
+    let launch_cfg = EngineLaunchConfig {
+        engine_directory: paths.engine_directory.clone(),
+        runtime_directory: paths.runtime_directory.clone(),
+        models: model_store.configured_server_models(),
+        max_loaded_models: 1,
+        idle_unload_ms: 180_000,
+        min_free_memory_mb: 2048,
+        busy_timeout_ms: 300_000,
+    };
+    engine.configure(launch_cfg).await;
+}
+
+#[tauri::command]
+async fn get_bootstrap_state(state: State<'_, AppRuntime>) -> Result<BootstrapPayload, String> {
+    let paths = state.paths.lock().await.clone();
+    let _ = paths.ensure_directories();
+    configure_engine_for_paths(&paths, &state.engine).await;
+
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let project_store = ProjectStore::new(paths.clone());
+    let voice_store = VoiceBankStore::new(paths.clone());
+    let model_store = ModelStore::new(paths.clone());
+
+    let projects = project_store
+        .list_projects(&settings.pronunciation)
+        .map_err(map_err)?;
+    let voices = voice_store.list().map_err(map_err)?;
+    let models = model_store.scan_inventory();
+    let engine_status = state.engine.refresh_status().await;
+
+    Ok(BootstrapPayload {
+        projects,
+        voices,
+        settings,
+        engine_status,
+        models,
+        models_directory: paths.models_directory.to_string_lossy().into_owned(),
+        is_custom_models_directory: paths.is_custom_models_directory(),
+        platform: std::env::consts::OS.to_string(),
+    })
+}
+
+#[tauri::command]
+async fn load_project_snapshot(
+    app: AppHandle,
+    state: State<'_, AppRuntime>,
+    project_id: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths);
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let snap = store
+        .load_snapshot(&dir, &settings.pronunciation)
+        .map_err(map_err)?;
+
+    // Watch active project directory so external CLI/MCP edits sync live into the WebView.
+    let watched_id = project_id.clone();
+    let app_clone = app.clone();
+    if let Ok(mut watcher) = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res {
+            let relevant = ev.paths.iter().any(|p| {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                name == "script.md" || name == "manifest.json" || name == "project.json"
+            });
+            if relevant {
+                let _ = app_clone.emit("project-files-changed", &watched_id);
+            }
+        }
+    }) {
+        let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+        let mut guard = state.watcher.lock().await;
+        *guard = Some(watcher);
+    }
+
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn create_project(
+    state: State<'_, AppRuntime>,
+    name: String,
+    default_voice_id: String,
+    initial_script: Option<String>,
+    external_directory: Option<String>,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths);
+    let ext = external_directory
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let (_cfg, dir) = store
+        .create_project(&name, &default_voice_id, initial_script.as_deref(), ext.as_deref())
+        .map_err(map_err)?;
+    store
+        .load_snapshot(&dir, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn mount_external_project(
+    state: State<'_, AppRuntime>,
+    directory: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths);
+    let dir = PathBuf::from(&directory);
+    let _cfg = store.mount_external_project(&dir).map_err(map_err)?;
+    store
+        .load_snapshot(&dir, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn unmount_external_project(
+    state: State<'_, AppRuntime>,
+    directory: String,
+) -> Result<(), String> {
+    let paths = state.paths.lock().await.clone();
+    let store = ProjectStore::new(paths);
+    store
+        .unmount_external_project(Path::new(&directory))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn save_raw_script(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    raw_script: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths);
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    store.save_script(&raw_script, &dir).map_err(map_err)?;
+    store
+        .load_snapshot(&dir, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn update_segment(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    segment_id: String,
+    speaker: Option<String>,
+    spoken_text: String,
+    directives: SegmentDirectives,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.update_segment(
+        &dir,
+        &segment_id,
+        speaker,
+        spoken_text,
+        directives,
+        &settings.pronunciation,
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
+async fn add_segment(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    speaker: Option<String>,
+    spoken_text: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.add_segment(&dir, speaker, spoken_text, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn delete_segment(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    segment_id: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.delete_segment(&dir, &segment_id, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn assign_speaker(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    speaker: Option<String>,
+    voice_id: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.assign_speaker(&dir, speaker.as_deref(), &voice_id, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn select_take(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    segment_id: String,
+    take_id: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.select_take(&dir, &segment_id, &take_id, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn apply_inline_override(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    segment_id: String,
+    span: PronunciationSpan,
+    new_spoken: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.apply_inline_override(&dir, &segment_id, &span, &new_spoken, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn remove_inline_override(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    segment_id: String,
+    span: PronunciationSpan,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.remove_inline_override(&dir, &segment_id, &span, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn render_project(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    only_segment_id: Option<String>,
+    force_retake: bool,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    configure_engine_for_paths(&paths, &state.engine).await;
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let model_store = ModelStore::new(paths.clone());
+    let models = model_store.resolve_installed_models();
+    let orch = ProjectOrchestrator::new(paths);
+
+    orch.render_project(
+        &dir,
+        state.engine.as_ref(),
+        &models,
+        &settings.pronunciation,
+        only_segment_id.as_deref(),
+        force_retake,
+    )
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+async fn export_project(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    stem_mode: StemExportMode,
+    mastering: Option<MasteringConfig>,
+) -> Result<ExportResult, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.export_project(&dir, stem_mode, mastering, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn add_preset_voice(
+    state: State<'_, AppRuntime>,
+    id: String,
+    display_name: String,
+    preset: CustomVoiceId,
+    default_instruct: Option<String>,
+) -> Result<VoiceProfile, String> {
+    let paths = state.paths.lock().await.clone();
+    VoiceBankStore::new(paths)
+        .add_preset(id, display_name, preset, default_instruct)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn add_cloned_voice(
+    state: State<'_, AppRuntime>,
+    id: String,
+    display_name: String,
+    source_audio_path: String,
+    reference_text: String,
+) -> Result<VoiceProfile, String> {
+    let paths = state.paths.lock().await.clone();
+    VoiceBankStore::new(paths)
+        .add_cloned(id, display_name, Path::new(&source_audio_path), reference_text, None)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn add_designed_voice(
+    state: State<'_, AppRuntime>,
+    id: String,
+    display_name: String,
+    instruct: String,
+) -> Result<VoiceProfile, String> {
+    let paths = state.paths.lock().await.clone();
+    VoiceBankStore::new(paths)
+        .add_designed(id, display_name, instruct)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn freeze_designed_voice(
+    state: State<'_, AppRuntime>,
+    source_id: String,
+    new_id: String,
+    display_name: String,
+    sample_audio_path: String,
+    reference_text: String,
+) -> Result<VoiceProfile, String> {
+    let paths = state.paths.lock().await.clone();
+    VoiceBankStore::new(paths)
+        .freeze_designed(
+            &source_id,
+            new_id,
+            display_name,
+            Path::new(&sample_audio_path),
+            reference_text,
+        )
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn delete_voice(state: State<'_, AppRuntime>, voice_id: String) -> Result<(), String> {
+    let paths = state.paths.lock().await.clone();
+    VoiceBankStore::new(paths)
+        .delete(&voice_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn synthesize_voice_audition(
+    state: State<'_, AppRuntime>,
+    voice_id: String,
+    text: String,
+) -> Result<VoiceAuditionResult, String> {
+    let paths = state.paths.lock().await.clone();
+    configure_engine_for_paths(&paths, &state.engine).await;
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let models = ModelStore::new(paths.clone()).resolve_installed_models();
+    let orch = ProjectOrchestrator::new(paths);
+    orch.synthesize_voice_audition(
+        &voice_id,
+        &text,
+        state.engine.as_ref(),
+        &models,
+        &settings.pronunciation,
+    )
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+async fn update_pronunciation_rules(
+    state: State<'_, AppRuntime>,
+    auto_rules: PronunciationAutoRules,
+) -> Result<TakeOneSettings, String> {
+    let paths = state.paths.lock().await.clone();
+    let mut settings = TakeOnePaths::load_settings(&paths.settings_file);
+    settings.pronunciation.auto_rules = auto_rules;
+    TakeOnePaths::save_settings(&settings, &paths.settings_file).map_err(map_err)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn add_pronunciation_entry(
+    state: State<'_, AppRuntime>,
+    term: String,
+    spoken: String,
+    note: Option<String>,
+) -> Result<TakeOneSettings, String> {
+    let paths = state.paths.lock().await.clone();
+    let mut settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let clean_term = term.trim().to_string();
+    let clean_spoken = spoken.trim().to_string();
+    if clean_term.is_empty() || clean_spoken.is_empty() {
+        return Err("原文与读法均不能为空".into());
+    }
+    if let Some(existing) = settings
+        .pronunciation
+        .entries
+        .iter_mut()
+        .find(|e| e.term == clean_term)
+    {
+        existing.spoken = clean_spoken;
+        existing.note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    } else {
+        settings
+            .pronunciation
+            .entries
+            .push(PronunciationEntry::new(clean_term, clean_spoken, note));
+    }
+    TakeOnePaths::save_settings(&settings, &paths.settings_file).map_err(map_err)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn delete_pronunciation_entry(
+    state: State<'_, AppRuntime>,
+    entry_id: String,
+) -> Result<TakeOneSettings, String> {
+    let paths = state.paths.lock().await.clone();
+    let mut settings = TakeOnePaths::load_settings(&paths.settings_file);
+    settings.pronunciation.entries.retain(|e| e.id != entry_id);
+    TakeOnePaths::save_settings(&settings, &paths.settings_file).map_err(map_err)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn analyze_pronunciation(
+    state: State<'_, AppRuntime>,
+    text: String,
+) -> Result<PronunciationAnalysis, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    Ok(PronunciationNormalizer::analyze(&text, &settings.pronunciation))
+}
+
+#[tauri::command]
+async fn set_theme_preferences(
+    state: State<'_, AppRuntime>,
+    accent: Option<String>,
+    appearance: Option<String>,
+) -> Result<TakeOneSettings, String> {
+    let paths = state.paths.lock().await.clone();
+    let mut settings = TakeOnePaths::load_settings(&paths.settings_file);
+    if let Some(a) = accent {
+        settings.theme_accent = Some(a);
+    }
+    if let Some(ap) = appearance {
+        settings.appearance = Some(ap);
+    }
+    TakeOnePaths::save_settings(&settings, &paths.settings_file).map_err(map_err)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn set_download_mirror(
+    state: State<'_, AppRuntime>,
+    mirror: ModelDownloadMirror,
+) -> Result<TakeOneSettings, String> {
+    let paths = state.paths.lock().await.clone();
+    let mut settings = TakeOnePaths::load_settings(&paths.settings_file);
+    settings.download_mirror = mirror;
+    TakeOnePaths::save_settings(&settings, &paths.settings_file).map_err(map_err)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn set_models_directory(
+    state: State<'_, AppRuntime>,
+    directory: Option<String>,
+) -> Result<BootstrapPayload, String> {
+    {
+        let mut paths = state.paths.lock().await;
+        let mut settings = TakeOnePaths::load_settings(&paths.settings_file);
+        settings.models_directory_path = directory.filter(|s| !s.trim().is_empty());
+        TakeOnePaths::save_settings(&settings, &paths.settings_file).map_err(map_err)?;
+        paths.models_directory = settings
+            .models_directory_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| paths.default_models_directory.clone());
+    }
+    get_bootstrap_state(state).await
+}
+
+#[tauri::command]
+async fn refresh_engine_status(state: State<'_, AppRuntime>) -> Result<EngineStatus, String> {
+    let paths = state.paths.lock().await.clone();
+    configure_engine_for_paths(&paths, &state.engine).await;
+    Ok(state.engine.refresh_status().await)
+}
+
+#[tauri::command]
+async fn unload_all_models(state: State<'_, AppRuntime>) -> Result<(), String> {
+    state.engine.unload_all_models().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn stop_engine(state: State<'_, AppRuntime>) -> Result<EngineStatus, String> {
+    state.engine.stop().await;
+    Ok(EngineStatus::Stopped)
+}
+
+#[tauri::command]
+async fn download_model(
+    app: AppHandle,
+    state: State<'_, AppRuntime>,
+    family: String,
+    package_id: String,
+) -> Result<Vec<ModelInventoryEntry>, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let model_store = ModelStore::new(paths);
+    let inventory = model_store.scan_inventory();
+    let entry = inventory
+        .into_iter()
+        .find(|e| e.family == family && e.package_id == package_id)
+        .ok_or_else(|| format!("未找到模型包 {}/{}", family, package_id))?;
+
+    let pkg_id_clone = package_id.clone();
+    let app_clone = app.clone();
+    model_store
+        .download_model(&entry, settings.download_mirror, move |downloaded, total| {
+            let _ = app_clone.emit(
+                "model-download-progress",
+                DownloadProgressEvent {
+                    package_id: pkg_id_clone.clone(),
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                },
+            );
+        })
+        .await
+        .map_err(map_err)?;
+
+    Ok(model_store.scan_inventory())
+}
+
+#[tauri::command]
+async fn read_audio_data_url(audio_path: String) -> Result<String, String> {
+    let bytes = fs::read(&audio_path).map_err(map_err)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:audio/wav;base64,{}", b64))
+}
+
+#[tauri::command]
+async fn reveal_path(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    let open_target = if target.exists() {
+        target
+    } else if let Some(parent) = target.parent() {
+        parent.to_path_buf()
+    } else {
+        target
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(&open_target)
+            .spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", open_target.display()))
+            .spawn();
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+struct UnusedPlaceholder {
+    _ok: bool,
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let paths = TakeOnePaths::resolve();
+    let runtime = AppRuntime {
+        paths: Mutex::new(paths),
+        engine: Arc::new(LocalAudioEngine::new()),
+        watcher: Mutex::new(None),
+    };
+
+    tauri::Builder::default()
+        .manage(runtime)
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = window_vibrancy::apply_vibrancy(
+                        &window,
+                        window_vibrancy::NSVisualEffectMaterial::Sidebar,
+                        None,
+                        None,
+                    );
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = window_vibrancy::apply_mica(&window, None);
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap_state,
+            load_project_snapshot,
+            create_project,
+            mount_external_project,
+            unmount_external_project,
+            save_raw_script,
+            update_segment,
+            add_segment,
+            delete_segment,
+            assign_speaker,
+            select_take,
+            apply_inline_override,
+            remove_inline_override,
+            render_project,
+            export_project,
+            add_preset_voice,
+            add_cloned_voice,
+            add_designed_voice,
+            freeze_designed_voice,
+            delete_voice,
+            synthesize_voice_audition,
+            update_pronunciation_rules,
+            add_pronunciation_entry,
+            delete_pronunciation_entry,
+            analyze_pronunciation,
+            set_theme_preferences,
+            set_download_mirror,
+            set_models_directory,
+            refresh_engine_status,
+            unload_all_models,
+            stop_engine,
+            download_model,
+            read_audio_data_url,
+            reveal_path,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building TakeOne Tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<AppRuntime>();
+                tauri::async_runtime::block_on(state.engine.stop());
+            }
+        });
+}

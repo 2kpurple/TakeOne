@@ -1,0 +1,402 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use super::pronunciation::PronunciationConfig;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomVoiceId {
+    Aiden,
+    Dylan,
+    Eric,
+    OnoAnna,
+    Ryan,
+    Serena,
+    Sohee,
+    UncleFu,
+    Vivian,
+}
+
+impl CustomVoiceId {
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::Aiden => "Aiden",
+            Self::Dylan => "Dylan",
+            Self::Eric => "Eric",
+            Self::OnoAnna => "Ono Anna",
+            Self::Ryan => "Ryan",
+            Self::Serena => "Serena",
+            Self::Sohee => "Sohee",
+            Self::UncleFu => "Uncle Fu",
+            Self::Vivian => "Vivian",
+        }
+    }
+
+    pub fn api_name(&self) -> &'static str {
+        match self {
+            Self::Aiden => "aiden",
+            Self::Dylan => "dylan",
+            Self::Eric => "eric",
+            Self::OnoAnna => "ono_anna",
+            Self::Ryan => "ryan",
+            Self::Serena => "serena",
+            Self::Sohee => "sohee",
+            Self::UncleFu => "uncle_fu",
+            Self::Vivian => "vivian",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Qwen3TtsVariant {
+    Base,
+    CustomVoice,
+    VoiceDesign,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceSource {
+    Cloned {
+        #[serde(rename = "referenceAudioFile")]
+        reference_audio_file: String,
+        #[serde(rename = "referenceText")]
+        reference_text: String,
+        #[serde(rename = "frozenFromDesign", default)]
+        frozen_from_design: Option<String>,
+    },
+    Preset {
+        #[serde(rename = "voiceID")]
+        voice_id: CustomVoiceId,
+        #[serde(rename = "defaultInstruct", default)]
+        default_instruct: Option<String>,
+    },
+    Designed {
+        instruct: String,
+    },
+}
+
+impl VoiceSource {
+    pub fn required_variant(&self) -> Qwen3TtsVariant {
+        match self {
+            Self::Cloned { .. } => Qwen3TtsVariant::Base,
+            Self::Preset { .. } => Qwen3TtsVariant::CustomVoice,
+            Self::Designed { .. } => Qwen3TtsVariant::VoiceDesign,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceScope {
+    Global,
+    ProjectPrivate,
+}
+
+impl Default for VoiceScope {
+    fn default() -> Self {
+        Self::Global
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceProfile {
+    pub id: String,
+    pub display_name: String,
+    pub source: VoiceSource,
+    #[serde(default)]
+    pub scope: VoiceScope,
+    #[serde(default = "default_speed")]
+    pub default_speed: f64,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_speed() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CastAssignment {
+    #[serde(rename = "voiceID")]
+    pub voice_id: String,
+    #[serde(default)]
+    pub speed: Option<f64>,
+    #[serde(default)]
+    pub instruct: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasteringConfig {
+    pub enabled: bool,
+    pub trim_silence: bool,
+    pub fade_ms: i32,
+    #[serde(rename = "targetLUFS")]
+    pub target_lufs: f64,
+}
+
+impl Default for MasteringConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            trim_silence: true,
+            fade_ms: 10,
+            target_lufs: -16.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: i32,
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "defaultVoiceID")]
+    pub default_voice_id: String,
+    #[serde(default)]
+    pub cast: BTreeMap<String, CastAssignment>,
+    #[serde(default)]
+    pub private_voices: Vec<VoiceProfile>,
+    #[serde(default = "default_pause_ms")]
+    pub default_pause_ms: i32,
+    #[serde(default)]
+    pub mastering: MasteringConfig,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_schema_version() -> i32 {
+    1
+}
+
+fn default_pause_ms() -> i32 {
+    300
+}
+
+impl ProjectConfig {
+    pub fn voice_id_for_speaker(&self, speaker: Option<&str>) -> Option<&str> {
+        match speaker {
+            None => Some(self.default_voice_id.as_str()),
+            Some(name) => self.cast.get(name).map(|c| c.voice_id.as_str()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SynthesisMetrics {
+    pub wall_ms: f64,
+    pub audio_duration_ms: f64,
+    pub rtf: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TakeSource {
+    RecordedOriginal {
+        #[serde(rename = "sourceAudioFile")]
+        source_audio_file: String,
+        #[serde(rename = "startMs")]
+        start_ms: i32,
+        #[serde(rename = "endMs")]
+        end_ms: i32,
+    },
+    Synthesized {
+        #[serde(rename = "modelID")]
+        model_id: String,
+        #[serde(rename = "voiceID")]
+        voice_id: String,
+        seed: u32,
+        metrics: SynthesisMetrics,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QcWarning {
+    DeadSilence { peak: f64 },
+    RunawayDuration {
+        #[serde(rename = "actualMs")]
+        actual_ms: i32,
+        #[serde(rename = "expectedMaxMs")]
+        expected_max_ms: i32,
+    },
+    ExcessiveHeadSilence { ms: i32 },
+    ExcessiveTailSilence { ms: i32 },
+    LowWordCoverage { ratio: f64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeRecord {
+    pub id: String,
+    pub audio_file: String,
+    #[serde(default)]
+    pub align_file: Option<String>,
+    pub duration_ms: i32,
+    pub source: TakeSource,
+    pub content_fingerprint: String,
+    #[serde(default)]
+    pub qc_warnings: Vec<QcWarning>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentManifestEntry {
+    pub id: String,
+    pub content_fingerprint: String,
+    #[serde(rename = "selectedTakeID", default)]
+    pub selected_take_id: Option<String>,
+    #[serde(default)]
+    pub takes: Vec<TakeRecord>,
+}
+
+impl SegmentManifestEntry {
+    pub fn selected_take(&self) -> Option<&TakeRecord> {
+        let target = self.selected_take_id.as_deref()?;
+        self.takes.iter().find(|t| t.id == target)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectManifest {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: i32,
+    #[serde(rename = "projectID")]
+    pub project_id: String,
+    #[serde(default)]
+    pub segments: Vec<SegmentManifestEntry>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "speaker")]
+pub enum SegmentSyncState {
+    UpToDate,
+    Stale,
+    Missing,
+    UnmappedSpeaker(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlignedWord {
+    pub word: String,
+    pub start_ms: i32,
+    pub end_ms: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechSegment {
+    pub start_sample: usize,
+    pub end_sample: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StemExportMode {
+    None,
+    PerSegment,
+    PerSpeaker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelDownloadMirror {
+    Modelscope,
+    Huggingface,
+}
+
+impl Default for ModelDownloadMirror {
+    fn default() -> Self {
+        Self::Modelscope
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeOneSettings {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: i32,
+    #[serde(default)]
+    pub models_directory_path: Option<String>,
+    #[serde(default)]
+    pub download_mirror: ModelDownloadMirror,
+    #[serde(default)]
+    pub pronunciation: PronunciationConfig,
+    #[serde(default)]
+    pub theme_accent: Option<String>,
+    #[serde(default)]
+    pub appearance: Option<String>,
+}
+
+impl Default for TakeOneSettings {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            models_directory_path: None,
+            download_mirror: ModelDownloadMirror::Modelscope,
+            pronunciation: PronunciationConfig::default(),
+            theme_accent: Some("bear".to_string()),
+            appearance: Some("light".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineBackend {
+    Metal,
+    Cuda,
+    Cpu,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+pub enum EngineStatus {
+    Stopped,
+    Starting { pid: u32 },
+    Ready {
+        port: u16,
+        backend: EngineBackend,
+        loaded_model: Option<String>,
+    },
+    Failed { reason: String },
+}
+
+pub fn slug_id(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if ch.is_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}

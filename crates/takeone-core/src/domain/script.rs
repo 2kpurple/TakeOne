@@ -1,0 +1,403 @@
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
+
+use super::pronunciation::{PronunciationConfig, PronunciationNormalizer};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentDirectives {
+    #[serde(default)]
+    pub pause_after_ms: Option<i32>,
+    #[serde(default)]
+    pub speed: Option<f64>,
+    #[serde(default)]
+    pub emotion: Option<String>,
+}
+
+impl SegmentDirectives {
+    pub fn is_empty(&self) -> bool {
+        self.pause_after_ms.is_none() && self.speed.is_none() && self.emotion.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptSegment {
+    pub id: String,
+    pub index: usize,
+    #[serde(default)]
+    pub section_title: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    pub raw_markdown: String,
+    pub spoken_text: String,
+    pub display_text: String,
+    pub resolved_tts_text: String,
+    pub directives: SegmentDirectives,
+    pub content_fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ScriptParseWarning {
+    InvalidDirective {
+        line: usize,
+        raw_tag: String,
+        reason: String,
+    },
+    EmptySegmentAfterStrippingDirectives {
+        line: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedScript {
+    pub segments: Vec<ScriptSegment>,
+    pub warnings: Vec<ScriptParseWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptSegmentDraft {
+    #[serde(default)]
+    pub section_title: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    pub spoken_text: String,
+    #[serde(default)]
+    pub directives: SegmentDirectives,
+}
+
+fn bracket_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[([^\]]+)\]").unwrap())
+}
+
+fn speaker_prefix_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^([^\s:：\[\]#]{1,24})\s*[:：]\s*(.+)$").unwrap())
+}
+
+pub struct ScriptParser;
+
+impl ScriptParser {
+    pub fn parse(markdown: &str, pronunciation: &PronunciationConfig) -> ParsedScript {
+        let mut segments = Vec::new();
+        let mut warnings = Vec::new();
+        let mut current_section: Option<String> = None;
+
+        let normalized = markdown.replace("\r\n", "\n");
+        let lines: Vec<&str> = normalized.split('\n').collect();
+
+        let mut block_lines: Vec<(usize, &str)> = Vec::new();
+
+        let flush_block = |block: &mut Vec<(usize, &str)>,
+                           section: &Option<String>,
+                           segments: &mut Vec<ScriptSegment>,
+                           warnings: &mut Vec<ScriptParseWarning>| {
+            if block.is_empty() {
+                return;
+            }
+            let start_line = block[0].0;
+            let raw_markdown = block
+                .iter()
+                .map(|(_, l)| l.trim())
+                .collect::<Vec<_>>()
+                .join("\n");
+            block.clear();
+
+            let (speaker, body) = Self::extract_speaker(&raw_markdown);
+            let (cleaned_body, directives) =
+                Self::extract_directives(&body, start_line, warnings);
+            let spoken_text = cleaned_body.trim().to_string();
+            if spoken_text.is_empty() {
+                warnings.push(ScriptParseWarning::EmptySegmentAfterStrippingDirectives {
+                    line: start_line,
+                });
+                return;
+            }
+
+            let analysis = PronunciationNormalizer::analyze(&spoken_text, pronunciation);
+            let index = segments.len();
+            let id = format!("seg-{:03}", index + 1);
+            let fingerprint = Self::compute_fingerprint(
+                speaker.as_deref(),
+                &analysis.spoken_text,
+                &directives,
+            );
+
+            segments.push(ScriptSegment {
+                id,
+                index,
+                section_title: section.clone(),
+                speaker,
+                raw_markdown,
+                spoken_text,
+                display_text: analysis.display_text,
+                resolved_tts_text: analysis.spoken_text,
+                directives,
+                content_fingerprint: fingerprint,
+            });
+        };
+
+        for (idx, line) in lines.iter().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                flush_block(&mut block_lines, &current_section, &mut segments, &mut warnings);
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                flush_block(&mut block_lines, &current_section, &mut segments, &mut warnings);
+                let title = trimmed.trim_start_matches('#').trim();
+                if !title.is_empty() {
+                    current_section = Some(title.to_string());
+                }
+                continue;
+            }
+            block_lines.push((line_no, trimmed));
+        }
+        flush_block(&mut block_lines, &current_section, &mut segments, &mut warnings);
+
+        ParsedScript { segments, warnings }
+    }
+
+    pub fn compute_fingerprint(
+        speaker: Option<&str>,
+        resolved_tts_text: &str,
+        directives: &SegmentDirectives,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(speaker.unwrap_or(""));
+        hasher.update("\n");
+        hasher.update(resolved_tts_text);
+        hasher.update("\n");
+        if let Some(p) = directives.pause_after_ms {
+            hasher.update(format!("pause={}", p));
+        }
+        hasher.update("\n");
+        if let Some(s) = directives.speed {
+            hasher.update(format!("speed={:.4}", s));
+        }
+        hasher.update("\n");
+        if let Some(ref e) = directives.emotion {
+            hasher.update(format!("emotion={}", e));
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    fn extract_speaker(raw: &str) -> (Option<String>, String) {
+        if let Some(caps) = speaker_prefix_regex().captures(raw) {
+            let candidate = caps.get(1).unwrap().as_str().trim();
+            let rest = caps.get(2).unwrap().as_str().trim();
+            // Avoid treating URL schemes like http:// or https:// as a speaker prefix.
+            if !candidate.eq_ignore_ascii_case("http") && !candidate.eq_ignore_ascii_case("https") {
+                return (Some(candidate.to_string()), rest.to_string());
+            }
+        }
+        (None, raw.to_string())
+    }
+
+    fn extract_directives(
+        body: &str,
+        line_no: usize,
+        warnings: &mut Vec<ScriptParseWarning>,
+    ) -> (String, SegmentDirectives) {
+        let mut directives = SegmentDirectives::default();
+        let mut out = String::with_capacity(body.len());
+        let mut cursor = 0usize;
+
+        for caps in bracket_regex().captures_iter(body) {
+            let full = caps.get(0).unwrap();
+            let inner = caps.get(1).unwrap().as_str().trim();
+
+            // Preserve inline `[original|spoken]` pronunciation overrides verbatim.
+            if inner.contains('|') {
+                continue;
+            }
+
+            if let Some(parsed) = Self::parse_directive(inner) {
+                out.push_str(&body[cursor..full.start()]);
+                cursor = full.end();
+                match parsed {
+                    Ok(DirectiveValue::Pause(ms)) => directives.pause_after_ms = Some(ms),
+                    Ok(DirectiveValue::Speed(s)) => directives.speed = Some(s),
+                    Ok(DirectiveValue::Emotion(e)) => directives.emotion = Some(e),
+                    Err(reason) => warnings.push(ScriptParseWarning::InvalidDirective {
+                        line: line_no,
+                        raw_tag: full.as_str().to_string(),
+                        reason,
+                    }),
+                }
+            }
+        }
+
+        out.push_str(&body[cursor..]);
+        (out.trim().to_string(), directives)
+    }
+
+    fn parse_directive(inner: &str) -> Option<Result<DirectiveValue, String>> {
+        let mut parts = inner.splitn(2, |c: char| c.is_whitespace() || c == ':' || c == '：');
+        let key = parts.next()?.trim().to_lowercase();
+        let val = parts.next().unwrap_or("").trim();
+
+        match key.as_str() {
+            "停顿" | "pause" => {
+                if val.is_empty() {
+                    return Some(Err("停顿标记缺少时长值".to_string()));
+                }
+                let lower = val.to_lowercase();
+                if let Some(ms_str) = lower.strip_suffix("ms") {
+                    match ms_str.trim().parse::<i32>() {
+                        Ok(ms) if ms >= 0 => Some(Ok(DirectiveValue::Pause(ms))),
+                        _ => Some(Err(format!("无效停顿毫秒值: {}", val))),
+                    }
+                } else if let Some(s_str) = lower.strip_suffix('s') {
+                    match s_str.trim().parse::<f64>() {
+                        Ok(s) if s.is_finite() && s >= 0.0 => {
+                            Some(Ok(DirectiveValue::Pause((s * 1000.0).round() as i32)))
+                        }
+                        _ => Some(Err(format!("无效停顿秒值: {}", val))),
+                    }
+                } else {
+                    match lower.parse::<i32>() {
+                        Ok(ms) if ms >= 0 => Some(Ok(DirectiveValue::Pause(ms))),
+                        _ => Some(Err(format!("无效停顿值: {}", val))),
+                    }
+                }
+            }
+            "语速" | "speed" => {
+                let cleaned = val.trim_end_matches(|c| c == 'x' || c == 'X');
+                match cleaned.parse::<f64>() {
+                    Ok(s) if s.is_finite() && s > 0.0 => Some(Ok(DirectiveValue::Speed(s))),
+                    _ => Some(Err(format!("语速必须为正数: {}", val))),
+                }
+            }
+            "情绪" | "语气" | "emotion" => {
+                if val.is_empty() {
+                    Some(Err("情绪标记不能为空".to_string()))
+                } else {
+                    Some(Ok(DirectiveValue::Emotion(val.to_string())))
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+enum DirectiveValue {
+    Pause(i32),
+    Speed(f64),
+    Emotion(String),
+}
+
+pub struct ScriptMarkdownRebuilder;
+
+impl ScriptMarkdownRebuilder {
+    pub fn rebuild(drafts: &[ScriptSegmentDraft]) -> String {
+        let mut blocks: Vec<String> = Vec::new();
+        let mut last_section: Option<&str> = None;
+
+        for draft in drafts {
+            if let Some(ref sec) = draft.section_title {
+                if last_section != Some(sec.as_str()) {
+                    blocks.push(format!("# {}", sec.trim()));
+                    last_section = Some(sec.as_str());
+                }
+            }
+
+            let mut line = String::new();
+            if let Some(ref speaker) = draft.speaker {
+                let trimmed = speaker.trim();
+                if !trimmed.is_empty() {
+                    line.push_str(trimmed);
+                    line.push('：');
+                }
+            }
+            line.push_str(draft.spoken_text.trim());
+
+            if let Some(pause) = draft.directives.pause_after_ms {
+                line.push_str(&format!(" [停顿 {}ms]", pause));
+            }
+            if let Some(speed) = draft.directives.speed {
+                line.push_str(&format!(" [语速 {:.2}]", speed));
+            }
+            if let Some(ref emotion) = draft.directives.emotion {
+                let trimmed = emotion.trim();
+                if !trimmed.is_empty() {
+                    line.push_str(&format!(" [情绪 {}]", trimmed));
+                }
+            }
+            blocks.push(line);
+        }
+
+        if blocks.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", blocks.join("\n\n"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_headings_speakers_directives_and_inline_pronunciation() {
+        let md = "# 开场\n\n主持人：欢迎实测 [5.20|五点二零] 版本。[停顿 400ms] [语速 1.08] [情绪 沉稳]\n\n嘉宾：太赞了。";
+        let parsed = ScriptParser::parse(md, &PronunciationConfig::default());
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.segments.len(), 2);
+
+        let s0 = &parsed.segments[0];
+        assert_eq!(s0.section_title.as_deref(), Some("开场"));
+        assert_eq!(s0.speaker.as_deref(), Some("主持人"));
+        assert_eq!(s0.display_text, "欢迎实测 5.20 版本。");
+        assert_eq!(s0.resolved_tts_text, "欢迎实测 五点二零 版本。");
+        assert_eq!(s0.directives.pause_after_ms, Some(400));
+        assert_eq!(s0.directives.speed, Some(1.08));
+        assert_eq!(s0.directives.emotion.as_deref(), Some("沉稳"));
+    }
+
+    #[test]
+    fn fingerprint_changes_when_pronunciation_changes() {
+        let md = "实测 5.20 版本。";
+        let p_enabled = ScriptParser::parse(md, &PronunciationConfig::default());
+        let p_disabled = ScriptParser::parse(md, &PronunciationConfig::disabled());
+        assert_ne!(
+            p_enabled.segments[0].content_fingerprint,
+            p_disabled.segments[0].content_fingerprint
+        );
+    }
+
+    #[test]
+    fn rebuilder_roundtrips_cleanly() {
+        let drafts = vec![
+            ScriptSegmentDraft {
+                section_title: Some("第一章".into()),
+                speaker: Some("主持人".into()),
+                spoken_text: "你好 [5.20|五点二零]".into(),
+                directives: SegmentDirectives {
+                    pause_after_ms: Some(350),
+                    speed: Some(1.05),
+                    emotion: Some("轻松".into()),
+                },
+            },
+            ScriptSegmentDraft {
+                section_title: Some("第一章".into()),
+                speaker: None,
+                spoken_text: "继续看第二句。".into(),
+                directives: SegmentDirectives::default(),
+            },
+        ];
+        let rebuilt = ScriptMarkdownRebuilder::rebuild(&drafts);
+        let reparsed = ScriptParser::parse(&rebuilt, &PronunciationConfig::default());
+        assert_eq!(reparsed.segments.len(), 2);
+        assert_eq!(reparsed.segments[0].display_text, "你好 5.20");
+        assert_eq!(reparsed.segments[0].directives.pause_after_ms, Some(350));
+    }
+}
