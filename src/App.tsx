@@ -27,13 +27,14 @@ export function App() {
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectScript, setNewProjectScript] = useState(
-    "# 开场\n[主持人] 欢迎来到本期视频，今天我们来实测 TakeOne 本地配音工作台。\n",
+    "# 开场\n[@旁白] 欢迎来到本期视频，今天我们来实测 TakeOne 本地配音工作台。\n",
   );
   const [isRendering, setIsRendering] = useState(false);
   const [renderingSegId, setRenderingSegId] = useState<string | null>(null);
   const [auditionsByVoice, setAuditionsByVoice] = useState<Record<string, VoiceAuditionResult>>({});
   const [downloadProgress, setDownloadProgress] = useState<Record<string, number>>({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
   const runSafe = useCallback(async <T,>(fn: () => Promise<T>): Promise<T | undefined> => {
     try {
@@ -119,6 +120,7 @@ export function App() {
   const handleSelectProject = useCallback(async (id: string) => {
     setActiveSection("projects");
     setSelectedProjectId(id);
+    setNoticeMessage(null);
     try {
       const snap = await backend.loadProjectSnapshot(id);
       setSnapshot(snap);
@@ -146,10 +148,16 @@ export function App() {
       setIsRendering(true);
       setRenderingSegId(onlySegmentId);
       setErrorMessage(null);
+      setNoticeMessage(null);
       try {
         const snap = await backend.renderProject(selectedProjectId, onlySegmentId, forceRetake);
         setSnapshot(snap);
         await refreshProjectsList();
+        if (snap.skippedUnmappedSpeakers && snap.skippedUnmappedSpeakers.length > 0) {
+          setNoticeMessage(
+            `已跳过未绑定音色的角色：${snap.skippedUnmappedSpeakers.join("、")}`,
+          );
+        }
       } catch (err) {
         setErrorMessage(String(err));
       } finally {
@@ -238,6 +246,15 @@ export function App() {
           </div>
         )}
 
+        {noticeMessage && (
+          <div className="notice-banner" data-testid="notice-banner">
+            <span>{noticeMessage}</span>
+            <button className="icon-mini-btn" onClick={() => setNoticeMessage(null)}>
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
         {activeSection === "voiceBank" ? (
           <VoiceBank
             voices={bootstrap.voices}
@@ -290,6 +307,10 @@ export function App() {
               await runSafe(async () => {
                 await backend.deleteVoice(voiceId);
                 await refreshProjectsList();
+                if (selectedProjectId) {
+                  const snap = await backend.loadProjectSnapshot(selectedProjectId);
+                  setSnapshot(snap);
+                }
               });
             }}
           />
@@ -306,29 +327,68 @@ export function App() {
             onToggleAppearance={handleToggleAppearance}
             onToggleInspector={() => setInspectorOpen((v) => !v)}
             onSaveRawScript={async (raw) => {
-              const snap = await backend.saveRawScript(snapshot.config.id, raw);
-              setSnapshot(snap);
-              await refreshProjectsList();
+              const snap = await runSafe(() => backend.saveRawScript(snapshot.config.id, raw));
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
             }}
             onUpdateSegment={async (params) => {
-              const snap = await backend.updateSegment({ projectId: snapshot.config.id, ...params });
-              setSnapshot(snap);
-              await refreshProjectsList();
+              const snap = await runSafe(() =>
+                backend.updateSegment({ projectId: snapshot.config.id, ...params }),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
             }}
             onAddSegment={async (speaker, spokenText) => {
-              const snap = await backend.addSegment(snapshot.config.id, speaker, spokenText);
-              setSnapshot(snap);
-              await refreshProjectsList();
+              const snap = await runSafe(() =>
+                backend.addSegment(snapshot.config.id, speaker, spokenText),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
             }}
             onDeleteSegment={async (segmentId) => {
-              const snap = await backend.deleteSegment(snapshot.config.id, segmentId);
-              setSnapshot(snap);
-              await refreshProjectsList();
+              const snap = await runSafe(() =>
+                backend.deleteSegment(snapshot.config.id, segmentId),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
             }}
-            onAssignSpeaker={async (speaker, voiceId) => {
-              const snap = await backend.assignSpeaker(snapshot.config.id, speaker, voiceId);
-              setSnapshot(snap);
-              await refreshProjectsList();
+            onUpsertCastAssignment={async (params) => {
+              const snap = await runSafe(() =>
+                backend.upsertCastAssignment({ projectId: snapshot.config.id, ...params }),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+              return Boolean(snap);
+            }}
+            onRenameSpeaker={async (oldSpeaker, newSpeaker) => {
+              const snap = await runSafe(() =>
+                backend.renameSpeaker({ projectId: snapshot.config.id, oldSpeaker, newSpeaker }),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+              return Boolean(snap);
+            }}
+            onDeleteSpeaker={async (speaker) => {
+              const snap = await runSafe(() =>
+                backend.deleteSpeaker(snapshot.config.id, speaker),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+              return Boolean(snap);
             }}
             onSelectTake={async (segmentId, takeId) => {
               const snap = await backend.selectTake(snapshot.config.id, segmentId, takeId);

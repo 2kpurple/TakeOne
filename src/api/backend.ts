@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AlignedWord,
   AudioImportInspection,
   BootstrapPayload,
   CustomVoiceId,
@@ -12,14 +13,18 @@ import type {
   ModelFamilySpec,
   ModelInventoryEntry,
   ModelParamsUpdateResult,
+  ProjectConfig,
   PronunciationAnalysis,
   PronunciationAutoRules,
   PronunciationConfig,
   PronunciationSpan,
+  ScriptParseWarning,
   SegmentCardDto,
   SegmentDirectives,
+  SegmentSyncState,
   StemExportMode,
   TakeOneSettings,
+  TakeRecord,
   VoiceAuditionResult,
   VoiceProfile,
   WorkbenchSnapshot,
@@ -44,13 +49,25 @@ export interface TakeOneBackend {
   updateSegment(params: {
     projectId: string;
     segmentId: string;
-    speaker: string | null;
+    speaker: string;
     spokenText: string;
     directives: SegmentDirectives;
   }): Promise<WorkbenchSnapshot>;
-  addSegment(projectId: string, speaker: string | null, spokenText: string): Promise<WorkbenchSnapshot>;
+  addSegment(projectId: string, speaker: string, spokenText: string): Promise<WorkbenchSnapshot>;
   deleteSegment(projectId: string, segmentId: string): Promise<WorkbenchSnapshot>;
-  assignSpeaker(projectId: string, speaker: string | null, voiceId: string): Promise<WorkbenchSnapshot>;
+  upsertCastAssignment(params: {
+    projectId: string;
+    speaker: string;
+    voiceId: string;
+    speed?: number | null;
+    instruct?: string | null;
+  }): Promise<WorkbenchSnapshot>;
+  renameSpeaker(params: {
+    projectId: string;
+    oldSpeaker: string;
+    newSpeaker: string;
+  }): Promise<WorkbenchSnapshot>;
+  deleteSpeaker(projectId: string, speaker: string): Promise<WorkbenchSnapshot>;
   selectTake(projectId: string, segmentId: string, takeId: string): Promise<WorkbenchSnapshot>;
   deleteTake(projectId: string, segmentId: string, takeId: string): Promise<WorkbenchSnapshot>;
   applyInlineOverride(
@@ -157,20 +174,38 @@ class TauriBackend implements TakeOneBackend {
   updateSegment(params: {
     projectId: string;
     segmentId: string;
-    speaker: string | null;
+    speaker: string;
     spokenText: string;
     directives: SegmentDirectives;
   }) {
     return invoke<WorkbenchSnapshot>("update_segment", params);
   }
-  addSegment(projectId: string, speaker: string | null, spokenText: string) {
+  addSegment(projectId: string, speaker: string, spokenText: string) {
     return invoke<WorkbenchSnapshot>("add_segment", { projectId, speaker, spokenText });
   }
   deleteSegment(projectId: string, segmentId: string) {
     return invoke<WorkbenchSnapshot>("delete_segment", { projectId, segmentId });
   }
-  assignSpeaker(projectId: string, speaker: string | null, voiceId: string) {
-    return invoke<WorkbenchSnapshot>("assign_speaker", { projectId, speaker, voiceId });
+  upsertCastAssignment(params: {
+    projectId: string;
+    speaker: string;
+    voiceId: string;
+    speed?: number | null;
+    instruct?: string | null;
+  }) {
+    return invoke<WorkbenchSnapshot>("upsert_cast_assignment", {
+      projectId: params.projectId,
+      speaker: params.speaker,
+      voiceId: params.voiceId,
+      speed: params.speed ?? null,
+      instruct: params.instruct ?? null,
+    });
+  }
+  renameSpeaker(params: { projectId: string; oldSpeaker: string; newSpeaker: string }) {
+    return invoke<WorkbenchSnapshot>("rename_speaker", params);
+  }
+  deleteSpeaker(projectId: string, speaker: string) {
+    return invoke<WorkbenchSnapshot>("delete_speaker", { projectId, speaker });
   }
   selectTake(projectId: string, segmentId: string, takeId: string) {
     return invoke<WorkbenchSnapshot>("select_take", { projectId, segmentId, takeId });
@@ -527,6 +562,256 @@ export function analyzePronunciationLocal(
   };
 }
 
+const DEFAULT_SPEAKER_NAME = "旁白";
+const UTF8_ENCODER = new TextEncoder();
+
+export function stableColorIndex(name: string): number {
+  let hash = 5381n;
+  const mask = 0xffffffffffffffffn;
+  for (const b of UTF8_ENCODER.encode(name)) {
+    hash = (((hash << 5n) + hash) + BigInt(b)) & mask;
+  }
+  return Number(hash % 8n);
+}
+
+export function validateSpeakerName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("角色名不能为空");
+  }
+  if ([...trimmed].length > 24) {
+    throw new Error("角色名不能超过 24 个字符");
+  }
+  if (/[\s[\]]/.test(trimmed)) {
+    throw new Error("角色名不能包含空白或方括号");
+  }
+  return trimmed;
+}
+
+function isVoiceCloned(voice: VoiceProfile): boolean {
+  return "cloned" in voice.source;
+}
+
+function effectiveInstructForVoice(
+  voice: VoiceProfile,
+  overrideInstruct?: string | null,
+): string | null {
+  const cleanOverride = overrideInstruct?.trim() || null;
+  if ("cloned" in voice.source) {
+    return null;
+  }
+  if ("preset" in voice.source) {
+    return cleanOverride ?? (voice.source.preset.defaultInstruct?.trim() || null);
+  }
+  const base = voice.source.designed.instruct.trim();
+  if (cleanOverride && base) return `${base}，${cleanOverride}`;
+  if (cleanOverride) return cleanOverride;
+  return base || null;
+}
+
+function computeSynthesisFingerprint(
+  resolvedTtsText: string,
+  voiceId: string,
+  effectiveSpeed: number,
+  effectiveInstruct: string | null,
+): string {
+  const inst = effectiveInstruct?.trim() ?? "";
+  return `v2\n${voiceId}\n${resolvedTtsText}\nspeed=${effectiveSpeed.toFixed(4)}\ninstruct=${inst}`;
+}
+
+interface ParsedFixtureSegment {
+  id: string;
+  index: number;
+  sectionTitle: string | null;
+  speaker: string;
+  spokenText: string;
+  directives: SegmentDirectives;
+  pronunciation: PronunciationAnalysis;
+}
+
+function parseDirectiveToken(
+  inner: string,
+): { kind: "pause"; value: number } | { kind: "speed"; value: number } | { kind: "emotion"; value: string } | { kind: "error"; reason: string } | null {
+  const sepIdx = inner.search(/[\s:：]/);
+  const key = (sepIdx === -1 ? inner : inner.slice(0, sepIdx)).trim().toLowerCase();
+  const val = sepIdx === -1 ? "" : inner.slice(sepIdx + 1).trim();
+
+  if (key === "停顿" || key === "pause") {
+    if (!val) return { kind: "error", reason: "停顿标记缺少时长值" };
+    const lower = val.toLowerCase();
+    if (lower.endsWith("ms")) {
+      const ms = Number.parseInt(lower.slice(0, -2).trim(), 10);
+      return Number.isFinite(ms) && ms >= 0
+        ? { kind: "pause", value: ms }
+        : { kind: "error", reason: `无效停顿毫秒值: ${val}` };
+    }
+    if (lower.endsWith("s")) {
+      const s = Number.parseFloat(lower.slice(0, -1).trim());
+      return Number.isFinite(s) && s >= 0
+        ? { kind: "pause", value: Math.round(s * 1000) }
+        : { kind: "error", reason: `无效停顿秒值: ${val}` };
+    }
+    const ms = Number.parseInt(lower, 10);
+    return Number.isFinite(ms) && ms >= 0
+      ? { kind: "pause", value: ms }
+      : { kind: "error", reason: `无效停顿值: ${val}` };
+  }
+
+  if (key === "语速" || key === "speed") {
+    const cleaned = val.replace(/[xX]+$/, "");
+    const s = Number.parseFloat(cleaned);
+    return Number.isFinite(s) && s > 0
+      ? { kind: "speed", value: s }
+      : { kind: "error", reason: `语速必须为正数: ${val}` };
+  }
+
+  if (key === "情绪" || key === "语气" || key === "emotion") {
+    return val ? { kind: "emotion", value: val } : { kind: "error", reason: "情绪标记不能为空" };
+  }
+
+  return null;
+}
+
+function parseScriptMarkdown(
+  markdown: string,
+  defaultSpeaker: string,
+  pronunciation: PronunciationConfig,
+): { segments: ParsedFixtureSegment[]; warnings: ScriptParseWarning[] } {
+  const segments: ParsedFixtureSegment[] = [];
+  const warnings: ScriptParseWarning[] = [];
+  let currentSection: string | null = null;
+  const fallbackSpeaker = defaultSpeaker.trim() || DEFAULT_SPEAKER_NAME;
+
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  let blockLines: Array<{ lineNo: number; text: string }> = [];
+
+  const flushBlock = () => {
+    if (blockLines.length === 0) return;
+    const startLine = blockLines[0].lineNo;
+    const rawBlock = blockLines.map((b) => b.text).join("\n");
+    blockLines = [];
+
+    let speaker = fallbackSpeaker;
+    let body = rawBlock;
+    if (rawBlock.startsWith("\\[@")) {
+      body = `[@${rawBlock.slice(3)}`;
+    } else {
+      const m = rawBlock.match(/^\[@([^\s[\]]{1,24})\]\s*([\s\S]+)$/);
+      if (m) {
+        speaker = m[1];
+        body = m[2].trim();
+      }
+    }
+
+    const directives: SegmentDirectives = {};
+    let cleaned = "";
+    let cursor = 0;
+    for (const m of body.matchAll(/\[([^\]]+)\]/g)) {
+      const full = m[0];
+      const inner = m[1].trim();
+      const idx = m.index!;
+      if (inner.includes("|")) continue;
+      const parsed = parseDirectiveToken(inner);
+      if (!parsed) continue;
+      cleaned += body.slice(cursor, idx);
+      cursor = idx + full.length;
+      if (parsed.kind === "pause") directives.pauseAfterMs = parsed.value;
+      else if (parsed.kind === "speed") directives.speed = parsed.value;
+      else if (parsed.kind === "emotion") directives.emotion = parsed.value;
+      else {
+        warnings.push({
+          kind: "invalidDirective",
+          line: startLine,
+          rawTag: full,
+          reason: parsed.reason,
+        });
+      }
+    }
+    cleaned += body.slice(cursor);
+    const spokenText = cleaned.trim();
+    if (!spokenText) {
+      warnings.push({ kind: "emptySegmentAfterStrippingDirectives", line: startLine });
+      return;
+    }
+
+    const analysis = analyzePronunciationLocal(spokenText, pronunciation);
+    const index = segments.length;
+    segments.push({
+      id: `seg-${String(index + 1).padStart(3, "0")}`,
+      index,
+      sectionTitle: currentSection,
+      speaker,
+      spokenText,
+      directives,
+      pronunciation: analysis,
+    });
+  };
+
+  lines.forEach((line, idx) => {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushBlock();
+      return;
+    }
+    if (trimmed.startsWith("#")) {
+      flushBlock();
+      const title = trimmed.replace(/^#+/, "").trim();
+      if (title) currentSection = title;
+      return;
+    }
+    blockLines.push({ lineNo: idx + 1, text: trimmed });
+  });
+  flushBlock();
+
+  return { segments, warnings };
+}
+
+interface FixtureSegmentDraft {
+  sectionTitle: string | null;
+  speaker: string;
+  spokenText: string;
+  directives: SegmentDirectives;
+}
+
+function rebuildScriptMarkdown(drafts: FixtureSegmentDraft[]): string {
+  const blocks: string[] = [];
+  let lastSection: string | null = null;
+  for (const d of drafts) {
+    if (d.sectionTitle && d.sectionTitle !== lastSection) {
+      blocks.push(`# ${d.sectionTitle.trim()}`);
+      lastSection = d.sectionTitle;
+    }
+    const sp = d.speaker.trim() || DEFAULT_SPEAKER_NAME;
+    let line = `[@${sp}] ${d.spokenText.trim()}`;
+    if (d.directives.pauseAfterMs != null) {
+      line += ` [停顿 ${d.directives.pauseAfterMs}ms]`;
+    }
+    if (d.directives.speed != null) {
+      line += ` [语速 ${d.directives.speed.toFixed(2)}]`;
+    }
+    if (d.directives.emotion?.trim()) {
+      line += ` [情绪 ${d.directives.emotion.trim()}]`;
+    }
+    blocks.push(line);
+  }
+  return blocks.length === 0 ? "" : `${blocks.join("\n\n")}\n`;
+}
+
+interface FixtureManifestEntry {
+  selectedTakeId: string | null;
+  takes: TakeRecord[];
+  alignedWordsByTakeId: Record<string, AlignedWord[]>;
+  peaksByTakeId: Record<string, number[]>;
+}
+
+interface FixtureProjectState {
+  projectDirectory: string;
+  config: ProjectConfig;
+  rawScript: string;
+  masterWavPath: string | null;
+  manifest: Record<string, FixtureManifestEntry>;
+}
+
 function makePeaks(seed: number, n = 108): number[] {
   return Array.from({ length: n }, (_, i) => {
     const env = Math.sin(((i + 1) / (n + 1)) * Math.PI);
@@ -742,7 +1027,6 @@ class BrowserFixtureBackend implements TakeOneBackend {
           frozenFromDesign: null,
         },
       },
-      scope: "global",
       defaultSpeed: 1.0,
       language: "zh",
       createdAt: "2026-12-01T10:00:00Z",
@@ -756,7 +1040,6 @@ class BrowserFixtureBackend implements TakeOneBackend {
           instruct: "温和克制、吐字清晰、略带磁性、语速平稳的中文纪实旁白女声",
         },
       },
-      scope: "global",
       defaultSpeed: 1.0,
       language: "zh",
       createdAt: "2026-12-01T10:00:00Z",
@@ -771,7 +1054,6 @@ class BrowserFixtureBackend implements TakeOneBackend {
           defaultInstruct: "自然流畅、节奏明快",
         },
       },
-      scope: "global",
       defaultSpeed: 1.0,
       language: "zh",
       createdAt: "2026-12-01T10:00:00Z",
@@ -779,7 +1061,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
     },
   ];
 
-  private snapshots: Record<string, WorkbenchSnapshot>;
+  private projects: Record<string, FixtureProjectState>;
   private engineStatus: EngineStatus = {
     state: "ready",
     port: 18421,
@@ -852,263 +1134,300 @@ class BrowserFixtureBackend implements TakeOneBackend {
   ];
 
   constructor() {
-    this.snapshots = {
-      "ep-14-local-tts": this.buildPrimarySnapshot(),
-      "takeone-launch": this.buildSecondarySnapshot(),
+    this.projects = {
+      "ep-14-local-tts": this.buildPrimaryProject(),
+      "takeone-launch": this.buildSecondaryProject(),
     };
   }
 
-  private buildPrimarySnapshot(): WorkbenchSnapshot {
+  private resolveSegmentVoice(
+    config: ProjectConfig,
+    seg: ParsedFixtureSegment,
+  ): {
+    voice: VoiceProfile;
+    effectiveSpeed: number;
+    effectiveInstruct: string | null;
+    synthesisFingerprint: string;
+  } | null {
+    const cast = config.cast[seg.speaker];
+    if (!cast) return null;
+    const voice = this.voices.find((v) => v.id === cast.voiceID);
+    if (!voice) return null;
+    const effectiveSpeed = seg.directives.speed ?? cast.speed ?? voice.defaultSpeed;
+    const overrideInstruct = seg.directives.emotion?.trim() || cast.instruct?.trim() || null;
+    const effectiveInstruct = effectiveInstructForVoice(voice, overrideInstruct);
+    const synthesisFingerprint = computeSynthesisFingerprint(
+      seg.pronunciation.spokenText,
+      voice.id,
+      effectiveSpeed,
+      effectiveInstruct,
+    );
+    return { voice, effectiveSpeed, effectiveInstruct, synthesisFingerprint };
+  }
+
+  private buildSnapshot(
+    proj: FixtureProjectState,
+    skippedUnmappedSpeakers: string[] = [],
+  ): WorkbenchSnapshot {
+    const parsed = parseScriptMarkdown(
+      proj.rawScript,
+      proj.config.defaultSpeaker,
+      this.settings.pronunciation,
+    );
+    const unmappedSet = new Set<string>();
+    const unmappedSpeakers: string[] = [];
+    let readyCount = 0;
+    let pendingCount = 0;
+    let qcWarningCount = 0;
+    let estimatedTotalDurationMs = 0;
+
+    const cards: SegmentCardDto[] = parsed.segments.map((seg, i) => {
+      const resolved = this.resolveSegmentVoice(proj.config, seg);
+      const entry = proj.manifest[seg.id];
+      const takes = entry?.takes ?? [];
+      const selectedTakeId = entry?.selectedTakeId ?? null;
+      const selectedTake = selectedTakeId
+        ? takes.find((t) => t.id === selectedTakeId) ?? null
+        : null;
+
+      let syncState: SegmentSyncState;
+      if (!resolved) {
+        syncState = { kind: "unmappedSpeaker", speaker: seg.speaker };
+        if (!unmappedSet.has(seg.speaker)) {
+          unmappedSet.add(seg.speaker);
+          unmappedSpeakers.push(seg.speaker);
+        }
+      } else if (!selectedTake) {
+        syncState = { kind: "missing" };
+      } else {
+        const voiceMatches =
+          "recordedOriginal" in selectedTake.source ||
+          selectedTake.source.synthesized.voiceID === resolved.voice.id;
+        syncState =
+          selectedTake.contentFingerprint === resolved.synthesisFingerprint && voiceMatches
+            ? { kind: "upToDate" }
+            : { kind: "stale" };
+      }
+
+      if (syncState.kind === "upToDate") readyCount += 1;
+      else pendingCount += 1;
+
+      const hasQcWarnings = (selectedTake?.qcWarnings.length ?? 0) > 0;
+      if (hasQcWarnings) qcWarningCount += 1;
+
+      if (selectedTake) {
+        estimatedTotalDurationMs += selectedTake.durationMs;
+        if (i + 1 < parsed.segments.length) {
+          estimatedTotalDurationMs += seg.directives.pauseAfterMs ?? proj.config.defaultPauseMs;
+        }
+      }
+
+      const alignedWords = selectedTake
+        ? entry?.alignedWordsByTakeId[selectedTake.id] ?? []
+        : [];
+      const waveformPeaks = selectedTake
+        ? entry?.peaksByTakeId[selectedTake.id] ?? []
+        : [];
+
+      return {
+        id: seg.id,
+        index: seg.index,
+        sectionTitle: seg.sectionTitle,
+        speaker: seg.speaker,
+        speakerColorIndex: stableColorIndex(seg.speaker),
+        spokenText: seg.spokenText,
+        displayText: seg.pronunciation.displayText,
+        resolvedTtsText: seg.pronunciation.spokenText,
+        directives: seg.directives,
+        resolvedVoiceId: resolved?.voice.id ?? null,
+        effectiveSpeed: resolved?.effectiveSpeed ?? null,
+        resolvedVoiceIsCloned: resolved ? isVoiceCloned(resolved.voice) : false,
+        syncState,
+        selectedTakeId,
+        takes,
+        alignedWords,
+        waveformPeaks,
+        hasQcWarnings,
+        pronunciation: seg.pronunciation,
+      };
+    });
+
+    return structuredClone({
+      projectDirectory: proj.projectDirectory,
+      config: proj.config,
+      rawScript: proj.rawScript,
+      cards,
+      parseWarnings: parsed.warnings,
+      unmappedSpeakers,
+      skippedUnmappedSpeakers,
+      readyCount,
+      pendingCount,
+      qcWarningCount,
+      estimatedTotalDurationMs,
+      masterWavPath: proj.masterWavPath,
+    });
+  }
+
+  private buildPrimaryProject(): FixtureProjectState {
     const raw1 = "欢迎回来，今天我们实测 [5.20|五点二零] 版本 Qwen3 本地配音引擎，2026 年推理速度提升 30%。";
     const raw2 = "最省心的变化是改一句台词只需要重录这一句，其余分镜的音轨和字幕完全不动。";
     const raw3 = "这一段我们在 v2.5.1 架构下对比了原声与克隆音色的自然度，注意听停顿与换气细节。";
     const raw4 = "这一句故意留作待合成段落，用来演示增量配音按钮上的待处理角标与筛选条。";
-    const a1 = analyzePronunciationLocal(raw1, this.settings.pronunciation);
-    const a2 = analyzePronunciationLocal(raw2, this.settings.pronunciation);
-    const a3 = analyzePronunciationLocal(raw3, this.settings.pronunciation);
-    const a4 = analyzePronunciationLocal(raw4, this.settings.pronunciation);
 
-    const cards: SegmentCardDto[] = [
-      {
-        id: "seg-001",
-        index: 0,
-        sectionTitle: "开场引入",
-        speaker: "主持人",
-        speakerColorIndex: 0,
-        spokenText: raw1,
-        displayText: a1.displayText,
-        resolvedTtsText: a1.spokenText,
-        directives: { pauseAfterMs: 400 },
-        resolvedVoiceId: "host-lin",
-        syncState: { kind: "upToDate" },
-        selectedTakeId: "take-02",
-        takes: [
-          {
-            id: "take-01",
-            audioFile: "takes/seg-001/take-01.wav",
-            durationMs: 4120,
-            source: { recordedOriginal: { sourceAudioFile: "imports/raw.wav", startMs: 0, endMs: 4120 } },
-            contentFingerprint: "fp-1",
-            qcWarnings: [],
-            createdAt: "2026-12-02T09:00:00Z",
-          },
-          {
-            id: "take-02",
-            audioFile: "takes/seg-001/take-02.wav",
-            alignFile: "takes/seg-001/take-02.align.json",
-            durationMs: 3840,
-            source: {
-              synthesized: {
-                modelID: "qwen3_tts_1_7b_base_q8_0",
-                voiceID: "host-lin",
-                seed: 42,
-                metrics: { wallMs: 520, audioDurationMs: 3840, rtf: 0.135 },
-              },
-            },
-            contentFingerprint: "fp-1",
-            qcWarnings: [],
-            createdAt: "2026-12-02T09:05:00Z",
-          },
-        ],
-        alignedWords: [
-          { word: "欢迎回来", startMs: 120, endMs: 740 },
-          { word: "五点二零", startMs: 820, endMs: 1560 },
-          { word: "千问三", startMs: 1620, endMs: 2380 },
-          { word: "百分之三十", startMs: 2450, endMs: 3500 },
-        ],
-        waveformPeaks: makePeaks(1),
-        hasQcWarnings: false,
-        pronunciation: a1,
+    const config: ProjectConfig = {
+      schemaVersion: 1,
+      id: "ep-14-local-tts",
+      name: "第 14 期 · 本地 AI 配音实测",
+      defaultSpeaker: "主持人",
+      cast: {
+        主持人: { voiceID: "host-lin" },
+        嘉宾: { voiceID: "serena-studio" },
       },
-      {
-        id: "seg-002",
-        index: 1,
-        sectionTitle: "开场引入",
-        speaker: "嘉宾",
-        speakerColorIndex: 1,
-        spokenText: raw2,
-        displayText: a2.displayText,
-        resolvedTtsText: a2.spokenText,
-        directives: { pauseAfterMs: 300, speed: 1.06 },
-        resolvedVoiceId: "serena-studio",
-        syncState: { kind: "upToDate" },
-        selectedTakeId: "take-01",
-        takes: [
-          {
-            id: "take-01",
-            audioFile: "takes/seg-002/take-01.wav",
-            durationMs: 3420,
-            source: {
-              synthesized: {
-                modelID: "qwen3_tts_1_7b_customvoice_q8_0",
-                voiceID: "serena-studio",
-                seed: 7,
-                metrics: { wallMs: 410, audioDurationMs: 3420, rtf: 0.12 },
-              },
-            },
-            contentFingerprint: "fp-2",
-            qcWarnings: [],
-            createdAt: "2026-12-02T09:06:00Z",
-          },
-        ],
-        alignedWords: [],
-        waveformPeaks: makePeaks(2),
-        hasQcWarnings: false,
-        pronunciation: a2,
-      },
-      {
-        id: "seg-003",
-        index: 2,
-        sectionTitle: "实测对比",
-        speaker: "主持人",
-        speakerColorIndex: 0,
-        spokenText: raw3,
-        displayText: a3.displayText,
-        resolvedTtsText: a3.spokenText,
-        directives: { emotion: "沉稳" },
-        resolvedVoiceId: "host-lin",
-        syncState: { kind: "upToDate" },
-        selectedTakeId: "take-01",
-        takes: [
-          {
-            id: "take-01",
-            audioFile: "takes/seg-003/take-01.wav",
-            durationMs: 4860,
-            source: {
-              synthesized: {
-                modelID: "qwen3_tts_1_7b_base_q8_0",
-                voiceID: "host-lin",
-                seed: 99,
-                metrics: { wallMs: 640, audioDurationMs: 4860, rtf: 0.13 },
-              },
-            },
-            contentFingerprint: "fp-3",
-            qcWarnings: [{ lowWordCoverage: { ratio: 0.74 } }, { excessiveTailSilence: { ms: 820 } }],
-            createdAt: "2026-12-02T09:08:00Z",
-          },
-        ],
-        alignedWords: [],
-        waveformPeaks: makePeaks(3),
-        hasQcWarnings: true,
-        pronunciation: a3,
-      },
-      {
-        id: "seg-004",
-        index: 3,
-        sectionTitle: "实测对比",
-        speaker: "嘉宾",
-        speakerColorIndex: 1,
-        spokenText: raw4,
-        displayText: a4.displayText,
-        resolvedTtsText: a4.spokenText,
-        directives: {},
-        resolvedVoiceId: "serena-studio",
-        syncState: { kind: "missing" },
-        selectedTakeId: null,
-        takes: [],
-        alignedWords: [],
-        waveformPeaks: [],
-        hasQcWarnings: false,
-        pronunciation: a4,
-      },
-    ];
+      defaultPauseMs: 300,
+      mastering: { enabled: true, trimSilence: true, fadeMs: 10, targetLUFS: -16 },
+      createdAt: "2026-12-02T09:00:00Z",
+      updatedAt: "2026-12-02T09:10:00Z",
+    };
+
+    const rawScript =
+      `# 开场引入\n\n` +
+      `[@主持人] ${raw1} [停顿 400ms]\n\n` +
+      `[@嘉宾] ${raw2} [停顿 300ms] [语速 1.06]\n\n` +
+      `# 实测对比\n\n` +
+      `[@主持人] ${raw3} [情绪 沉稳]\n\n` +
+      `[@嘉宾] ${raw4}\n`;
+
+    const parsed = parseScriptMarkdown(rawScript, config.defaultSpeaker, this.settings.pronunciation);
+    const fp1 = this.resolveSegmentVoice(config, parsed.segments[0])!.synthesisFingerprint;
+    const fp2 = this.resolveSegmentVoice(config, parsed.segments[1])!.synthesisFingerprint;
+    const fp3 = this.resolveSegmentVoice(config, parsed.segments[2])!.synthesisFingerprint;
 
     return {
       projectDirectory: "~/Documents/TakeOne/ep-14-local-tts",
-      config: {
-        schemaVersion: 1,
-        id: "ep-14-local-tts",
-        name: "第 14 期 · 本地 AI 配音实测",
-        defaultVoiceID: "host-lin",
-        cast: {
-          主持人: { voiceID: "host-lin" },
-          嘉宾: { voiceID: "serena-studio" },
-        },
-        privateVoices: [],
-        defaultPauseMs: 300,
-        mastering: { enabled: true, trimSilence: true, fadeMs: 10, targetLUFS: -16 },
-        createdAt: "2026-12-02T09:00:00Z",
-        updatedAt: "2026-12-02T09:10:00Z",
-      },
-      rawScript: `# 开场引入\n\n主持人：${raw1} [停顿 400ms]\n\n嘉宾：${raw2} [停顿 300ms] [语速 1.06]\n\n# 实测对比\n\n主持人：${raw3} [情绪 沉稳]\n\n嘉宾：${raw4}\n`,
-      cards,
-      parseWarnings: [],
-      unmappedSpeakers: [],
-      readyCount: 3,
-      pendingCount: 1,
-      qcWarningCount: 1,
-      estimatedTotalDurationMs: 12820,
+      config,
+      rawScript,
       masterWavPath: null,
+      manifest: {
+        "seg-001": {
+          selectedTakeId: "take-02",
+          takes: [
+            {
+              id: "take-01",
+              audioFile: "takes/seg-001/take-01.wav",
+              durationMs: 4120,
+              source: { recordedOriginal: { sourceAudioFile: "imports/raw.wav", startMs: 0, endMs: 4120 } },
+              contentFingerprint: fp1,
+              qcWarnings: [],
+              createdAt: "2026-12-02T09:00:00Z",
+            },
+            {
+              id: "take-02",
+              audioFile: "takes/seg-001/take-02.wav",
+              alignFile: "takes/seg-001/take-02.align.json",
+              durationMs: 3840,
+              source: {
+                synthesized: {
+                  modelID: "qwen3_tts_1_7b_base_q8_0",
+                  voiceID: "host-lin",
+                  seed: 42,
+                  metrics: { wallMs: 520, audioDurationMs: 3840, rtf: 0.135 },
+                },
+              },
+              contentFingerprint: fp1,
+              qcWarnings: [],
+              createdAt: "2026-12-02T09:05:00Z",
+            },
+          ],
+          alignedWordsByTakeId: {
+            "take-02": [
+              { word: "欢迎回来", startMs: 120, endMs: 740 },
+              { word: "五点二零", startMs: 820, endMs: 1560 },
+              { word: "千问三", startMs: 1620, endMs: 2380 },
+              { word: "百分之三十", startMs: 2450, endMs: 3500 },
+            ],
+          },
+          peaksByTakeId: {
+            "take-01": makePeaks(11),
+            "take-02": makePeaks(1),
+          },
+        },
+        "seg-002": {
+          selectedTakeId: "take-01",
+          takes: [
+            {
+              id: "take-01",
+              audioFile: "takes/seg-002/take-01.wav",
+              durationMs: 3420,
+              source: {
+                synthesized: {
+                  modelID: "qwen3_tts_1_7b_customvoice_q8_0",
+                  voiceID: "serena-studio",
+                  seed: 7,
+                  metrics: { wallMs: 410, audioDurationMs: 3420, rtf: 0.12 },
+                },
+              },
+              contentFingerprint: fp2,
+              qcWarnings: [],
+              createdAt: "2026-12-02T09:06:00Z",
+            },
+          ],
+          alignedWordsByTakeId: {},
+          peaksByTakeId: { "take-01": makePeaks(2) },
+        },
+        "seg-003": {
+          selectedTakeId: "take-01",
+          takes: [
+            {
+              id: "take-01",
+              audioFile: "takes/seg-003/take-01.wav",
+              durationMs: 4860,
+              source: {
+                synthesized: {
+                  modelID: "qwen3_tts_1_7b_base_q8_0",
+                  voiceID: "host-lin",
+                  seed: 99,
+                  metrics: { wallMs: 640, audioDurationMs: 4860, rtf: 0.13 },
+                },
+              },
+              contentFingerprint: fp3,
+              qcWarnings: [{ lowWordCoverage: { ratio: 0.74 } }, { excessiveTailSilence: { ms: 820 } }],
+              createdAt: "2026-12-02T09:08:00Z",
+            },
+          ],
+          alignedWordsByTakeId: {},
+          peaksByTakeId: { "take-01": makePeaks(3) },
+        },
+      },
     };
   }
 
-  private buildSecondarySnapshot(): WorkbenchSnapshot {
+  private buildSecondaryProject(): FixtureProjectState {
     const raw1 = "欢迎了解 TakeOne，跨平台运行在 macOS 与 Windows 的剧本级口播配音工作台。";
-    const a1 = analyzePronunciationLocal(raw1, this.settings.pronunciation);
     return {
       projectDirectory: "~/Documents/TakeOne/takeone-launch",
       config: {
         schemaVersion: 1,
         id: "takeone-launch",
         name: "TakeOne 1.0 宣传片",
-        defaultVoiceID: "serena-studio",
-        cast: {},
-        privateVoices: [],
+        defaultSpeaker: DEFAULT_SPEAKER_NAME,
+        cast: {
+          [DEFAULT_SPEAKER_NAME]: { voiceID: "serena-studio" },
+        },
         defaultPauseMs: 300,
         mastering: { enabled: true, trimSilence: true, fadeMs: 10, targetLUFS: -16 },
         createdAt: "2026-12-01T08:00:00Z",
         updatedAt: "2026-12-01T08:00:00Z",
       },
-      rawScript: `# 产品发布\n\n${raw1}\n`,
-      cards: [
-        {
-          id: "seg-001",
-          index: 0,
-          sectionTitle: "产品发布",
-          speaker: null,
-          speakerColorIndex: 0,
-          spokenText: raw1,
-          displayText: a1.displayText,
-          resolvedTtsText: a1.spokenText,
-          directives: {},
-          resolvedVoiceId: "serena-studio",
-          syncState: { kind: "missing" },
-          selectedTakeId: null,
-          takes: [],
-          alignedWords: [],
-          waveformPeaks: [],
-          hasQcWarnings: false,
-          pronunciation: a1,
-        },
-      ],
-      parseWarnings: [],
-      unmappedSpeakers: [],
-      readyCount: 0,
-      pendingCount: 1,
-      qcWarningCount: 0,
-      estimatedTotalDurationMs: 0,
+      rawScript: `# 产品发布\n\n[@${DEFAULT_SPEAKER_NAME}] ${raw1}\n`,
       masterWavPath: null,
+      manifest: {},
     };
   }
 
-  private refreshPronunciationOnSnapshots() {
-    for (const snap of Object.values(this.snapshots)) {
-      for (const card of snap.cards) {
-        const a = analyzePronunciationLocal(card.spokenText, this.settings.pronunciation);
-        card.pronunciation = a;
-        card.displayText = a.displayText;
-        card.resolvedTtsText = a.spokenText;
-      }
-      snap.readyCount = snap.cards.filter((c) => c.syncState.kind === "upToDate").length;
-      snap.pendingCount = snap.cards.length - snap.readyCount;
-      snap.qcWarningCount = snap.cards.filter((c) => c.hasQcWarnings).length;
-    }
-  }
-
   async getBootstrapState(): Promise<BootstrapPayload> {
-    this.refreshPronunciationOnSnapshots();
-    return {
-      projects: Object.values(this.snapshots).map((s) => ({
+    const projects = Object.values(this.projects).map((proj) => {
+      const s = this.buildSnapshot(proj);
+      return {
         id: s.config.id,
         name: s.config.name,
         directory: s.projectDirectory,
@@ -1117,7 +1436,10 @@ class BrowserFixtureBackend implements TakeOneBackend {
         totalCount: s.cards.length,
         qcWarningCount: s.qcWarningCount,
         updatedAt: s.config.updatedAt,
-      })),
+      };
+    });
+    return {
+      projects,
       voices: [...this.voices],
       settings: structuredClone(this.settings),
       engineStatus: this.engineStatus,
@@ -1130,60 +1452,40 @@ class BrowserFixtureBackend implements TakeOneBackend {
   }
 
   async loadProjectSnapshot(projectId: string) {
-    this.refreshPronunciationOnSnapshots();
-    return structuredClone(this.snapshots[projectId] || Object.values(this.snapshots)[0]);
+    const proj = this.projects[projectId] || Object.values(this.projects)[0];
+    return this.buildSnapshot(proj);
   }
 
   async createProject(params: { name: string; defaultVoiceId: string; initialScript?: string }) {
     const id = `proj-${Date.now()}`;
-    const text = params.initialScript?.trim() || "欢迎来到新项目。";
-    const a = analyzePronunciationLocal(text, this.settings.pronunciation);
-    const snap: WorkbenchSnapshot = {
+    const defaultSpeaker = DEFAULT_SPEAKER_NAME;
+    const rawScript =
+      params.initialScript?.trim() ||
+      `# 开场\n[@${defaultSpeaker}] 欢迎来到本期视频，今天我们来实测 TakeOne 本地配音工作台。\n`;
+    const cast: ProjectConfig["cast"] = {};
+    if (params.defaultVoiceId.trim()) {
+      cast[defaultSpeaker] = { voiceID: params.defaultVoiceId.trim() };
+    }
+    const now = new Date().toISOString();
+    const proj: FixtureProjectState = {
       projectDirectory: `~/Documents/TakeOne/${id}`,
       config: {
         schemaVersion: 1,
         id,
         name: params.name,
-        defaultVoiceID: params.defaultVoiceId,
-        cast: {},
-        privateVoices: [],
+        defaultSpeaker,
+        cast,
         defaultPauseMs: 300,
         mastering: { enabled: true, trimSilence: true, fadeMs: 10, targetLUFS: -16 },
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: now,
+        updatedAt: now,
       },
-      rawScript: `# 开场\n\n${text}\n`,
-      cards: [
-        {
-          id: "seg-001",
-          index: 0,
-          sectionTitle: "开场",
-          speaker: null,
-          speakerColorIndex: 0,
-          spokenText: text,
-          displayText: a.displayText,
-          resolvedTtsText: a.spokenText,
-          directives: {},
-          resolvedVoiceId: params.defaultVoiceId,
-          syncState: { kind: "missing" },
-          selectedTakeId: null,
-          takes: [],
-          alignedWords: [],
-          waveformPeaks: [],
-          hasQcWarnings: false,
-          pronunciation: a,
-        },
-      ],
-      parseWarnings: [],
-      unmappedSpeakers: [],
-      readyCount: 0,
-      pendingCount: 1,
-      qcWarningCount: 0,
-      estimatedTotalDurationMs: 0,
+      rawScript,
       masterWavPath: null,
+      manifest: {},
     };
-    this.snapshots[id] = snap;
-    return structuredClone(snap);
+    this.projects[id] = proj;
+    return this.buildSnapshot(proj);
   }
 
   async mountExternalProject() {
@@ -1192,111 +1494,226 @@ class BrowserFixtureBackend implements TakeOneBackend {
   async unmountExternalProject() {}
 
   async saveRawScript(projectId: string, rawScript: string) {
-    const snap = this.snapshots[projectId];
-    snap.rawScript = rawScript;
-    return structuredClone(snap);
+    const proj = this.projects[projectId];
+    proj.rawScript = rawScript;
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
   }
 
   async updateSegment(params: {
     projectId: string;
     segmentId: string;
-    speaker: string | null;
+    speaker: string;
     spokenText: string;
     directives: SegmentDirectives;
   }) {
-    const snap = this.snapshots[params.projectId];
-    const card = snap.cards.find((c) => c.id === params.segmentId)!;
-    const textChanged = card.spokenText !== params.spokenText;
-    card.speaker = params.speaker;
-    card.spokenText = params.spokenText;
-    card.directives = params.directives;
-    const a = analyzePronunciationLocal(params.spokenText, this.settings.pronunciation);
-    card.pronunciation = a;
-    card.displayText = a.displayText;
-    card.resolvedTtsText = a.spokenText;
-    if (textChanged && card.takes.length > 0) {
-      card.syncState = { kind: "stale" };
-    }
-    this.refreshPronunciationOnSnapshots();
-    return structuredClone(snap);
+    const proj = this.projects[params.projectId];
+    const resolvedSpeaker = params.speaker.trim()
+      ? validateSpeakerName(params.speaker)
+      : proj.config.defaultSpeaker;
+    const parsed = parseScriptMarkdown(
+      proj.rawScript,
+      proj.config.defaultSpeaker,
+      this.settings.pronunciation,
+    );
+    let found = false;
+    const drafts: FixtureSegmentDraft[] = parsed.segments.map((seg) => {
+      if (seg.id === params.segmentId) {
+        found = true;
+        return {
+          sectionTitle: seg.sectionTitle,
+          speaker: resolvedSpeaker,
+          spokenText: params.spokenText,
+          directives: params.directives,
+        };
+      }
+      return {
+        sectionTitle: seg.sectionTitle,
+        speaker: seg.speaker,
+        spokenText: seg.spokenText,
+        directives: seg.directives,
+      };
+    });
+    if (!found) throw new Error(`找不到段落 ${params.segmentId}`);
+    proj.rawScript = rebuildScriptMarkdown(drafts);
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
   }
 
-  async addSegment(projectId: string, speaker: string | null, spokenText: string) {
-    const snap = this.snapshots[projectId];
-    const nextIdx = snap.cards.length;
-    const a = analyzePronunciationLocal(spokenText, this.settings.pronunciation);
-    snap.cards.push({
-      id: `seg-${String(nextIdx + 1).padStart(3, "0")}`,
-      index: nextIdx,
-      sectionTitle: snap.cards[nextIdx - 1]?.sectionTitle ?? "新章节",
-      speaker,
-      speakerColorIndex: speaker ? 1 : 0,
+  async addSegment(projectId: string, speaker: string, spokenText: string) {
+    const proj = this.projects[projectId];
+    const resolvedSpeaker = speaker.trim()
+      ? validateSpeakerName(speaker)
+      : proj.config.defaultSpeaker;
+    const parsed = parseScriptMarkdown(
+      proj.rawScript,
+      proj.config.defaultSpeaker,
+      this.settings.pronunciation,
+    );
+    const lastSection = parsed.segments[parsed.segments.length - 1]?.sectionTitle ?? "新章节";
+    const drafts: FixtureSegmentDraft[] = parsed.segments.map((seg) => ({
+      sectionTitle: seg.sectionTitle,
+      speaker: seg.speaker,
+      spokenText: seg.spokenText,
+      directives: seg.directives,
+    }));
+    drafts.push({
+      sectionTitle: lastSection,
+      speaker: resolvedSpeaker,
       spokenText,
-      displayText: a.displayText,
-      resolvedTtsText: a.spokenText,
       directives: {},
-      resolvedVoiceId: snap.config.defaultVoiceID,
-      syncState: { kind: "missing" },
-      selectedTakeId: null,
-      takes: [],
-      alignedWords: [],
-      waveformPeaks: [],
-      hasQcWarnings: false,
-      pronunciation: a,
     });
-    this.refreshPronunciationOnSnapshots();
-    return structuredClone(snap);
+    proj.rawScript = rebuildScriptMarkdown(drafts);
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
   }
 
   async deleteSegment(projectId: string, segmentId: string) {
-    const snap = this.snapshots[projectId];
-    snap.cards = snap.cards.filter((c) => c.id !== segmentId);
-    this.refreshPronunciationOnSnapshots();
-    return structuredClone(snap);
+    const proj = this.projects[projectId];
+    const parsed = parseScriptMarkdown(
+      proj.rawScript,
+      proj.config.defaultSpeaker,
+      this.settings.pronunciation,
+    );
+    const drafts: FixtureSegmentDraft[] = parsed.segments
+      .filter((seg) => seg.id !== segmentId)
+      .map((seg) => ({
+        sectionTitle: seg.sectionTitle,
+        speaker: seg.speaker,
+        spokenText: seg.spokenText,
+        directives: seg.directives,
+      }));
+    proj.rawScript = rebuildScriptMarkdown(drafts);
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
   }
 
-  async assignSpeaker(projectId: string, speaker: string | null, voiceId: string) {
-    const snap = this.snapshots[projectId];
-    if (speaker) {
-      snap.config.cast[speaker] = { voiceID: voiceId };
-    } else {
-      snap.config.defaultVoiceID = voiceId;
+  async upsertCastAssignment(params: {
+    projectId: string;
+    speaker: string;
+    voiceId: string;
+    speed?: number | null;
+    instruct?: string | null;
+  }) {
+    const proj = this.projects[params.projectId];
+    const cleanSpeaker = validateSpeakerName(params.speaker);
+    const cleanVoiceId = params.voiceId.trim();
+    if (!cleanVoiceId) throw new Error("请选择全局音色");
+    if (!this.voices.some((v) => v.id === cleanVoiceId)) {
+      throw new Error(`找不到音色 ${cleanVoiceId}`);
     }
-    for (const c of snap.cards) {
-      if ((c.speaker ?? null) === speaker) c.resolvedVoiceId = voiceId;
+    if (params.speed != null && (!Number.isFinite(params.speed) || params.speed <= 0)) {
+      throw new Error("角色语速必须为正数");
     }
-    return structuredClone(snap);
+    const cleanInstruct = params.instruct?.trim() || null;
+    proj.config.cast[cleanSpeaker] = {
+      voiceID: cleanVoiceId,
+      speed: params.speed ?? null,
+      instruct: cleanInstruct,
+    };
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
+  }
+
+  async renameSpeaker(params: { projectId: string; oldSpeaker: string; newSpeaker: string }) {
+    const proj = this.projects[params.projectId];
+    const cleanOld = params.oldSpeaker.trim();
+    if (!cleanOld) throw new Error("原角色名不能为空");
+    const cleanNew = validateSpeakerName(params.newSpeaker);
+    if (cleanOld === cleanNew) throw new Error("新角色名不能与原角色名相同");
+
+    const parsed = parseScriptMarkdown(
+      proj.rawScript,
+      proj.config.defaultSpeaker,
+      this.settings.pronunciation,
+    );
+    if (
+      cleanNew in proj.config.cast ||
+      parsed.segments.some((s) => s.speaker === cleanNew)
+    ) {
+      throw new Error(`角色 @${cleanNew} 已存在`);
+    }
+    const exists =
+      cleanOld in proj.config.cast ||
+      proj.config.defaultSpeaker === cleanOld ||
+      parsed.segments.some((s) => s.speaker === cleanOld);
+    if (!exists) throw new Error(`角色 @${cleanOld} 不存在`);
+
+    if (cleanOld in proj.config.cast) {
+      const assignment = proj.config.cast[cleanOld];
+      delete proj.config.cast[cleanOld];
+      proj.config.cast[cleanNew] = assignment;
+    }
+    if (proj.config.defaultSpeaker === cleanOld) {
+      proj.config.defaultSpeaker = cleanNew;
+    }
+
+    let scriptChanged = false;
+    const drafts: FixtureSegmentDraft[] = parsed.segments.map((seg) => {
+      if (seg.speaker === cleanOld) {
+        scriptChanged = true;
+        return {
+          sectionTitle: seg.sectionTitle,
+          speaker: cleanNew,
+          spokenText: seg.spokenText,
+          directives: seg.directives,
+        };
+      }
+      return {
+        sectionTitle: seg.sectionTitle,
+        speaker: seg.speaker,
+        spokenText: seg.spokenText,
+        directives: seg.directives,
+      };
+    });
+    if (scriptChanged) {
+      proj.rawScript = rebuildScriptMarkdown(drafts);
+    }
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
+  }
+
+  async deleteSpeaker(projectId: string, speaker: string) {
+    const proj = this.projects[projectId];
+    const cleanSpeaker = speaker.trim();
+    if (!cleanSpeaker) throw new Error("角色名不能为空");
+    if (cleanSpeaker === proj.config.defaultSpeaker) {
+      throw new Error("默认角色不可删除");
+    }
+    const parsed = parseScriptMarkdown(
+      proj.rawScript,
+      proj.config.defaultSpeaker,
+      this.settings.pronunciation,
+    );
+    if (parsed.segments.some((s) => s.speaker === cleanSpeaker)) {
+      throw new Error(`角色 @${cleanSpeaker} 仍在剧本中使用，无法删除`);
+    }
+    delete proj.config.cast[cleanSpeaker];
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
   }
 
   async selectTake(projectId: string, segmentId: string, takeId: string) {
-    const snap = this.snapshots[projectId];
-    const card = snap.cards.find((c) => c.id === segmentId)!;
-    card.selectedTakeId = takeId;
-    const take = card.takes.find((t) => t.id === takeId);
-    card.hasQcWarnings = (take?.qcWarnings.length ?? 0) > 0;
-    this.refreshPronunciationOnSnapshots();
-    return structuredClone(snap);
+    const proj = this.projects[projectId];
+    const entry = proj.manifest[segmentId];
+    if (!entry || !entry.takes.some((t) => t.id === takeId)) {
+      throw new Error(`找不到版本 ${takeId}`);
+    }
+    entry.selectedTakeId = takeId;
+    return this.buildSnapshot(proj);
   }
 
   async deleteTake(projectId: string, segmentId: string, takeId: string) {
-    const snap = this.snapshots[projectId];
-    const card = snap.cards.find((c) => c.id === segmentId)!;
-    card.takes = card.takes.filter((t) => t.id !== takeId);
-    if (card.selectedTakeId === takeId) {
-      card.selectedTakeId = card.takes[card.takes.length - 1]?.id ?? null;
+    const proj = this.projects[projectId];
+    const entry = proj.manifest[segmentId];
+    if (!entry) throw new Error(`找不到段落 ${segmentId}`);
+    entry.takes = entry.takes.filter((t) => t.id !== takeId);
+    delete entry.alignedWordsByTakeId[takeId];
+    delete entry.peaksByTakeId[takeId];
+    if (entry.selectedTakeId === takeId) {
+      entry.selectedTakeId = entry.takes[entry.takes.length - 1]?.id ?? null;
     }
-    const nextTake = card.takes.find((t) => t.id === card.selectedTakeId) ?? null;
-    card.hasQcWarnings = (nextTake?.qcWarnings.length ?? 0) > 0;
-    if (!nextTake) {
-      card.syncState = { kind: "missing" };
-      card.waveformPeaks = [];
-      card.alignedWords = [];
-    }
-    snap.readyCount = snap.cards.filter((c) => c.syncState.kind === "upToDate").length;
-    snap.pendingCount = snap.cards.length - snap.readyCount;
-    snap.qcWarningCount = snap.cards.filter((c) => c.hasQcWarnings).length;
-    this.refreshPronunciationOnSnapshots();
-    return structuredClone(snap);
+    return this.buildSnapshot(proj);
   }
 
   async applyInlineOverride(
@@ -1305,8 +1722,9 @@ class BrowserFixtureBackend implements TakeOneBackend {
     span: PronunciationSpan,
     newSpoken: string,
   ) {
-    const snap = this.snapshots[projectId];
-    const card = snap.cards.find((c) => c.id === segmentId)!;
+    const snap = await this.loadProjectSnapshot(projectId);
+    const card = snap.cards.find((c) => c.id === segmentId);
+    if (!card) throw new Error(`找不到段落 ${segmentId}`);
     const updated =
       card.spokenText.slice(0, span.rawByteStart) +
       `[${span.display}|${newSpoken.trim()}]` +
@@ -1314,15 +1732,16 @@ class BrowserFixtureBackend implements TakeOneBackend {
     return this.updateSegment({
       projectId,
       segmentId,
-      speaker: card.speaker ?? null,
+      speaker: card.speaker,
       spokenText: updated,
       directives: card.directives,
     });
   }
 
   async removeInlineOverride(projectId: string, segmentId: string, span: PronunciationSpan) {
-    const snap = this.snapshots[projectId];
-    const card = snap.cards.find((c) => c.id === segmentId)!;
+    const snap = await this.loadProjectSnapshot(projectId);
+    const card = snap.cards.find((c) => c.id === segmentId);
+    if (!card) throw new Error(`找不到段落 ${segmentId}`);
     const updated =
       card.spokenText.slice(0, span.rawByteStart) +
       span.display +
@@ -1330,51 +1749,114 @@ class BrowserFixtureBackend implements TakeOneBackend {
     return this.updateSegment({
       projectId,
       segmentId,
-      speaker: card.speaker ?? null,
+      speaker: card.speaker,
       spokenText: updated,
       directives: card.directives,
     });
   }
 
   async renderProject(projectId: string, onlySegmentId: string | null, forceRetake: boolean) {
-    const snap = this.snapshots[projectId];
-    for (const card of snap.cards) {
-      if (onlySegmentId && card.id !== onlySegmentId) continue;
-      if (!forceRetake && card.syncState.kind === "upToDate") continue;
-      const nextId = `take-${String(card.takes.length + 1).padStart(2, "0")}`;
-      card.takes.push({
+    const proj = this.projects[projectId];
+    const parsed = parseScriptMarkdown(
+      proj.rawScript,
+      proj.config.defaultSpeaker,
+      this.settings.pronunciation,
+    );
+    const skippedUnmappedSpeakers: string[] = [];
+    const skippedSet = new Set<string>();
+
+    const synthSegment = (seg: ParsedFixtureSegment) => {
+      const resolved = this.resolveSegmentVoice(proj.config, seg)!;
+      const entry = (proj.manifest[seg.id] ??= {
+        selectedTakeId: null,
+        takes: [],
+        alignedWordsByTakeId: {},
+        peaksByTakeId: {},
+      });
+      const nextId = `take-${String(entry.takes.length + 1).padStart(2, "0")}`;
+      const modelID =
+        "cloned" in resolved.voice.source
+          ? "qwen3_tts_1_7b_base_q8_0"
+          : "preset" in resolved.voice.source
+            ? "qwen3_tts_1_7b_customvoice_q8_0"
+            : "qwen3_tts_1_7b_voicedesign_q8_0";
+      entry.takes.push({
         id: nextId,
-        audioFile: `takes/${card.id}/${nextId}.wav`,
+        audioFile: `takes/${seg.id}/${nextId}.wav`,
         durationMs: 3200,
         source: {
           synthesized: {
-            modelID: "qwen3_tts_1_7b_base_q8_0",
-            voiceID: card.resolvedVoiceId || "host-lin",
-            seed: Math.floor(Math.random() * 9999),
+            modelID,
+            voiceID: resolved.voice.id,
+            seed: 1000 + seg.index * 37 + entry.takes.length,
             metrics: { wallMs: 380, audioDurationMs: 3200, rtf: 0.11 },
           },
         },
-        contentFingerprint: "fp-new",
+        contentFingerprint: resolved.synthesisFingerprint,
         qcWarnings: [],
         createdAt: new Date().toISOString(),
       });
-      card.selectedTakeId = nextId;
-      card.syncState = { kind: "upToDate" };
-      card.hasQcWarnings = false;
-      card.waveformPeaks = makePeaks(card.index + card.takes.length);
+      entry.selectedTakeId = nextId;
+      entry.peaksByTakeId[nextId] = makePeaks(seg.index + entry.takes.length);
+    };
+
+    if (onlySegmentId) {
+      const seg = parsed.segments.find((s) => s.id === onlySegmentId);
+      if (!seg) throw new Error(`找不到段落 ${onlySegmentId}`);
+      const resolved = this.resolveSegmentVoice(proj.config, seg);
+      if (!resolved) {
+        throw new Error(`角色 @${seg.speaker} 尚未绑定音色`);
+      }
+      const entry = proj.manifest[seg.id];
+      const selected = entry?.selectedTakeId
+        ? entry.takes.find((t) => t.id === entry.selectedTakeId) ?? null
+        : null;
+      const upToDate =
+        selected &&
+        selected.contentFingerprint === resolved.synthesisFingerprint &&
+        ("recordedOriginal" in selected.source ||
+          selected.source.synthesized.voiceID === resolved.voice.id);
+      if (forceRetake || !upToDate) {
+        synthSegment(seg);
+      }
+    } else {
+      for (const seg of parsed.segments) {
+        const resolved = this.resolveSegmentVoice(proj.config, seg);
+        if (!resolved) {
+          if (!skippedSet.has(seg.speaker)) {
+            skippedSet.add(seg.speaker);
+            skippedUnmappedSpeakers.push(seg.speaker);
+          }
+          continue;
+        }
+        const entry = proj.manifest[seg.id];
+        const selected = entry?.selectedTakeId
+          ? entry.takes.find((t) => t.id === entry.selectedTakeId) ?? null
+          : null;
+        const upToDate =
+          selected &&
+          selected.contentFingerprint === resolved.synthesisFingerprint &&
+          ("recordedOriginal" in selected.source ||
+            selected.source.synthesized.voiceID === resolved.voice.id);
+        if (forceRetake || !upToDate) {
+          synthSegment(seg);
+        }
+      }
     }
-    this.refreshPronunciationOnSnapshots();
-    return structuredClone(snap);
+
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj, skippedUnmappedSpeakers);
   }
 
   async exportProject(projectId: string): Promise<ExportResult> {
-    const snap = this.snapshots[projectId];
-    snap.masterWavPath = `${snap.projectDirectory}/export/master.wav`;
+    const proj = this.projects[projectId];
+    const snap = this.buildSnapshot(proj);
+    proj.masterWavPath = `${proj.projectDirectory}/export/master.wav`;
     return {
-      masterWavPath: snap.masterWavPath,
-      srtPath: `${snap.projectDirectory}/export/captions.srt`,
-      wordsJsonPath: `${snap.projectDirectory}/export/words.json`,
-      timelineJsonPath: `${snap.projectDirectory}/export/timeline.json`,
+      masterWavPath: proj.masterWavPath,
+      srtPath: `${proj.projectDirectory}/export/captions.srt`,
+      wordsJsonPath: `${proj.projectDirectory}/export/words.json`,
+      timelineJsonPath: `${proj.projectDirectory}/export/timeline.json`,
       stemPaths: [],
       totalDurationMs: snap.estimatedTotalDurationMs,
     };
@@ -1390,7 +1872,6 @@ class BrowserFixtureBackend implements TakeOneBackend {
       id: params.id,
       displayName: params.displayName,
       source: { preset: { voiceID: params.preset, defaultInstruct: params.defaultInstruct ?? null } },
-      scope: "global",
       defaultSpeed: 1,
       language: "zh",
       createdAt: new Date().toISOString(),
@@ -1415,7 +1896,6 @@ class BrowserFixtureBackend implements TakeOneBackend {
           referenceText: params.referenceText,
         },
       },
-      scope: "global",
       defaultSpeed: 1,
       language: "zh",
       createdAt: new Date().toISOString(),
@@ -1430,7 +1910,6 @@ class BrowserFixtureBackend implements TakeOneBackend {
       id: params.id,
       displayName: params.displayName,
       source: { designed: { instruct: params.instruct } },
-      scope: "global",
       defaultSpeed: 1,
       language: "zh",
       createdAt: new Date().toISOString(),
@@ -1457,7 +1936,6 @@ class BrowserFixtureBackend implements TakeOneBackend {
           frozenFromDesign: params.sourceId,
         },
       },
-      scope: "global",
       defaultSpeed: 1,
       language: "zh",
       createdAt: new Date().toISOString(),
@@ -1486,7 +1964,6 @@ class BrowserFixtureBackend implements TakeOneBackend {
 
   async updatePronunciationRules(autoRules: PronunciationAutoRules) {
     this.settings.pronunciation.autoRules = autoRules;
-    this.refreshPronunciationOnSnapshots();
     return structuredClone(this.settings);
   }
 
@@ -1497,7 +1974,6 @@ class BrowserFixtureBackend implements TakeOneBackend {
       spoken: spoken.trim(),
       note: note?.trim() || null,
     });
-    this.refreshPronunciationOnSnapshots();
     return structuredClone(this.settings);
   }
 
@@ -1505,7 +1981,6 @@ class BrowserFixtureBackend implements TakeOneBackend {
     this.settings.pronunciation.entries = this.settings.pronunciation.entries.filter(
       (e) => e.id !== entryId,
     );
-    this.refreshPronunciationOnSnapshots();
     return structuredClone(this.settings);
   }
 

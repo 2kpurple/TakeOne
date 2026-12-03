@@ -39,7 +39,6 @@ export interface VoiceProfile {
   id: string;
   displayName: string;
   source: VoiceSource;
-  scope: "global" | "projectPrivate";
   defaultSpeed: number;
   language?: string | null;
   notes?: string | null;
@@ -64,9 +63,8 @@ export interface ProjectConfig {
   schemaVersion: number;
   id: string;
   name: string;
-  defaultVoiceID: string;
+  defaultSpeaker: string;
   cast: Record<string, CastAssignment>;
-  privateVoices: VoiceProfile[];
   defaultPauseMs: number;
   mastering: MasteringConfig;
   createdAt: string;
@@ -165,6 +163,14 @@ export interface AlignedWord {
   endMs: number;
 }
 
+export interface ExportWordEntry {
+  segmentId: string;
+  speaker: string;
+  word: string;
+  startMs: number;
+  endMs: number;
+}
+
 export type SegmentSyncState =
   | { kind: "upToDate" }
   | { kind: "stale" }
@@ -175,13 +181,15 @@ export interface SegmentCardDto {
   id: string;
   index: number;
   sectionTitle?: string | null;
-  speaker?: string | null;
+  speaker: string;
   speakerColorIndex: number;
   spokenText: string;
   displayText: string;
   resolvedTtsText: string;
   directives: SegmentDirectives;
   resolvedVoiceId?: string | null;
+  effectiveSpeed?: number | null;
+  resolvedVoiceIsCloned: boolean;
   syncState: SegmentSyncState;
   selectedTakeId?: string | null;
   takes: TakeRecord[];
@@ -216,6 +224,7 @@ export interface WorkbenchSnapshot {
   cards: SegmentCardDto[];
   parseWarnings: ScriptParseWarning[];
   unmappedSpeakers: string[];
+  skippedUnmappedSpeakers?: string[];
   readyCount: number;
   pendingCount: number;
   qcWarningCount: number;
