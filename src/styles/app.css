@@ -894,6 +894,7 @@ input[type="radio"] {
   color: var(--text-secondary);
   min-width: 34px;
   text-align: right;
+  flex-shrink: 0;
 }
 
 .take-chip {
@@ -903,6 +904,8 @@ input[type="radio"] {
   background: var(--bg-surface);
   padding: 2px 6px;
   border-radius: 4px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 /* ===== Floating Frosted-Glass Capsule Dock ===== */
@@ -1919,10 +1922,20 @@ input[type="radio"] {
   display: flex;
   align-items: center;
   gap: 6px;
+  width: 100%;
   min-width: 0;
 }
 
+.workshop-take-index {
+  font-weight: 600;
+  font-size: 12px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .workshop-take-instruct {
+  flex: 1;
+  min-width: 0;
   font-size: 11px;
   color: var(--text-secondary);
   overflow: hidden;
@@ -1934,6 +1947,8 @@ input[type="radio"] {
   display: flex;
   align-items: center;
   gap: 10px;
+  width: 100%;
+  min-width: 0;
 }
 
 .workshop-save-box {

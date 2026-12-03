@@ -505,10 +505,12 @@ export function VoiceDesignWorkshopModal({
                         data-testid={`workshop-take-select-${idx}`}
                       >
                         <div className="workshop-take-meta">
-                          <span style={{ fontWeight: 600, fontSize: 12 }}>候选 #{idx + 1}</span>
+                          <span className="workshop-take-index">候选 #{idx + 1}</span>
                           <span className="take-chip">seed {take.seed}</span>
                           <span className="take-chip">{take.speed.toFixed(2)}x</span>
-                          <span className="workshop-take-instruct">{take.instruct}</span>
+                          <span className="workshop-take-instruct" title={take.instruct}>
+                            {take.instruct}
+                          </span>
                         </div>
                         <div className="workshop-take-wave-row">
                           <div className="waveform-bars">
