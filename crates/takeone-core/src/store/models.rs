@@ -691,6 +691,87 @@ impl ModelStore {
         }
     }
 
+    /// User-Agent sent when downloading model weights from mirrors (ModelScope LFS CDN
+    /// rejects requests without a User-Agent with HTTP 403).
+    const DOWNLOAD_USER_AGENT: &'static str = concat!("TakeOne/", env!("CARGO_PKG_VERSION"));
+
+    /// Builds the HTTP client used for model weight downloads.
+    fn build_download_client() -> CoreResult<Client> {
+        Client::builder()
+            .user_agent(Self::DOWNLOAD_USER_AGENT)
+            .build()
+            .map_err(|e| CoreError::Network(e.to_string()))
+    }
+
+    /// Downloads a single file from `url` to `dest_path` using `.part` staging and HTTP Range resume.
+    async fn download_url_to_path<F>(
+        client: &Client,
+        url: &str,
+        dest_path: &Path,
+        on_progress: &mut F,
+    ) -> CoreResult<()>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let part_path = PathBuf::from(format!("{}.part", dest_path.display()));
+        let existing = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+
+        let mut req = client.get(url);
+        if existing > 0 {
+            req = req.header("Range", format!("bytes={}-", existing));
+        }
+
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| CoreError::Network(e.to_string()))?;
+
+        // Handle HTTP 416 Range Not Satisfiable by restarting from byte 0
+        if resp.status().as_u16() == 416 && existing > 0 {
+            let _ = fs::remove_file(&part_path);
+            resp = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| CoreError::Network(e.to_string()))?;
+        }
+
+        if !resp.status().is_success() {
+            return Err(CoreError::Network(format!(
+                "下载失败 HTTP {} ({})",
+                resp.status(),
+                url
+            )));
+        }
+
+        let is_partial = resp.status().as_u16() == 206;
+        let base_offset = if is_partial { existing } else { 0 };
+        let total = resp.content_length().map(|len| len + base_offset);
+
+        let mut out = if is_partial {
+            OpenOptions::new().create(true).append(true).open(&part_path)?
+        } else {
+            fs::File::create(&part_path)?
+        };
+
+        let mut downloaded = base_offset;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| CoreError::Network(e.to_string()))?;
+            out.write_all(&chunk)?;
+            downloaded += chunk.len() as u64;
+            on_progress(downloaded, total);
+        }
+        out.flush()?;
+        drop(out);
+
+        fs::rename(&part_path, dest_path)?;
+        Ok(())
+    }
+
     pub async fn download_model<F>(
         &self,
         entry: &ModelInventoryEntry,
@@ -708,7 +789,7 @@ impl ModelStore {
             return Err(CoreError::Network("该模型缺少下载文件元数据".into()));
         };
 
-        let client = Client::new();
+        let client = Self::build_download_client()?;
         let mut primary_dest: Option<PathBuf> = None;
 
         for file in &files {
@@ -737,62 +818,7 @@ impl ModelStore {
             }
 
             let url = Self::download_url_for_file(entry, file, mirror)?;
-            if let Some(parent) = dest_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let part_path = PathBuf::from(format!("{}.part", dest_path.display()));
-            let existing = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-
-            let mut req = client.get(&url);
-            if existing > 0 {
-                req = req.header("Range", format!("bytes={}-", existing));
-            }
-
-            let mut resp = req
-                .send()
-                .await
-                .map_err(|e| CoreError::Network(e.to_string()))?;
-
-            // Handle HTTP 416 Range Not Satisfiable by restarting from byte 0
-            if resp.status().as_u16() == 416 && existing > 0 {
-                let _ = fs::remove_file(&part_path);
-                resp = client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| CoreError::Network(e.to_string()))?;
-            }
-
-            if !resp.status().is_success() {
-                return Err(CoreError::Network(format!(
-                    "下载失败 HTTP {} ({})",
-                    resp.status(),
-                    url
-                )));
-            }
-
-            let is_partial = resp.status().as_u16() == 206;
-            let base_offset = if is_partial { existing } else { 0 };
-            let total = resp.content_length().map(|len| len + base_offset);
-
-            let mut out = if is_partial {
-                OpenOptions::new().create(true).append(true).open(&part_path)?
-            } else {
-                fs::File::create(&part_path)?
-            };
-
-            let mut downloaded = base_offset;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| CoreError::Network(e.to_string()))?;
-                out.write_all(&chunk)?;
-                downloaded += chunk.len() as u64;
-                on_progress(downloaded, total);
-            }
-            out.flush()?;
-            drop(out);
-
-            fs::rename(&part_path, &dest_path)?;
+            Self::download_url_to_path(&client, &url, &dest_path, &mut on_progress).await?;
         }
 
         primary_dest.ok_or_else(|| CoreError::Network("模型文件列表为空".into()))
@@ -1138,5 +1164,64 @@ mod tests {
         assert!(asr.options.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn download_client_sends_user_agent_across_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let has_ua = req.lines().any(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.starts_with("user-agent:")
+                        && lower.contains(&ModelStore::DOWNLOAD_USER_AGENT.to_ascii_lowercase())
+                });
+
+                if first_line.starts_with("GET /resolve ") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{}/cdn\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        addr
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                } else if first_line.starts_with("GET /cdn ") && has_ua {
+                    let body = b"GGUF_PAYLOAD";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                    socket.write_all(body).await.unwrap();
+                } else {
+                    let resp = "HTTP/1.1 403 Forbidden\r\nX-Tengine-Error: denied by UA ACL = blacklist\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("model.gguf");
+        let client = ModelStore::build_download_client().unwrap();
+        let url = format!("http://{}/resolve", addr);
+        let mut last_progress = (0u64, None);
+
+        ModelStore::download_url_to_path(&client, &url, &dest, &mut |done, total| {
+            last_progress = (done, total);
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"GGUF_PAYLOAD");
+        assert_eq!(last_progress, (12, Some(12)));
     }
 }
