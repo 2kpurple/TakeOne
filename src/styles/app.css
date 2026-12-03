@@ -1209,6 +1209,45 @@ input[type="radio"] {
   gap: 11px;
 }
 
+.selection-context-menu {
+  position: fixed;
+  z-index: 85;
+  min-width: 184px;
+  max-width: 260px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  box-shadow: var(--shadow-popover);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.selection-context-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  text-align: left;
+  transition: background var(--dur-fast), color var(--dur-fast);
+}
+
+.selection-context-item:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.selection-context-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .pron-popover-actions {
   display: flex;
   align-items: center;

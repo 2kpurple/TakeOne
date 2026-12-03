@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Copy,
   Crosshair,
   Download,
   Edit3,
@@ -293,6 +294,12 @@ export function Workbench({
   const [lastExport, setLastExport] = useState<ExportResult | null>(null);
 
   const [popoverState, setPopoverState] = useState<PronPopoverState | null>(null);
+  const [selectionMenu, setSelectionMenu] = useState<{
+    x: number;
+    y: number;
+    anchorRect: DOMRect;
+    payload: PronPopoverPayload;
+  } | null>(null);
 
   const [activePlaySegId, setActivePlaySegId] = useState<string | null>(null);
   const [activeTimeMs, setActiveTimeMs] = useState<number>(0);
@@ -308,6 +315,7 @@ export function Workbench({
   const castAddPopoverRef = useRef<HTMLDivElement | null>(null);
   const projectRulesPopoverRef = useRef<HTMLDivElement | null>(null);
   const speakerMenuRef = useRef<HTMLDivElement | null>(null);
+  const selectionMenuRef = useRef<HTMLDivElement | null>(null);
   const [draftSpeed, setDraftSpeed] = useState<number>(1.0);
   const [draftEmotion, setDraftEmotion] = useState<string>("");
 
@@ -379,7 +387,7 @@ export function Workbench({
   );
 
   useEffect(() => {
-    if (!castPopover && !castAddPopover && !projectRulesPopover && !speakerMenu) return;
+    if (!castPopover && !castAddPopover && !projectRulesPopover && !speakerMenu && !selectionMenu) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
@@ -420,10 +428,16 @@ export function Workbench({
         }
         setSpeakerMenu(null);
       }
+      if (selectionMenu) {
+        if (selectionMenuRef.current?.contains(target)) {
+          return;
+        }
+        setSelectionMenu(null);
+      }
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [castPopover, castAddPopover, projectRulesPopover, speakerMenu]);
+  }, [castPopover, castAddPopover, projectRulesPopover, speakerMenu, selectionMenu]);
 
   useEffect(() => {
     if (!castPopover) return;
@@ -651,6 +665,7 @@ export function Workbench({
 
       if (e.key === "Escape") {
         setPopoverState(null);
+        setSelectionMenu(null);
         setCastPopover(null);
         setCastAddPopover(null);
         setProjectRulesPopover(null);
@@ -706,12 +721,13 @@ export function Workbench({
       setCastAddPopover(null);
       setProjectRulesPopover(null);
       setSpeakerMenu(null);
+      setSelectionMenu(null);
       setPopoverState({ ...next, x, y });
     },
     [],
   );
 
-  const handleSegmentTextMouseUp = useCallback(
+  const handleSegmentTextContextMenu = useCallback(
     (e: MouseEvent<HTMLDivElement>, card: SegmentCardDto) => {
       const container = e.currentTarget;
       const sel = window.getSelection();
@@ -750,6 +766,9 @@ export function Workbench({
       const displayCharEnd = rawEnd - trail;
       if (displayCharStart >= displayCharEnd) return;
 
+      e.preventDefault();
+      e.stopPropagation();
+
       const exactSpan = card.pronunciation.spans.find(
         (s) =>
           s.source !== "plain" &&
@@ -757,37 +776,51 @@ export function Workbench({
           s.displayCharEnd === displayCharEnd,
       );
       const rangeRect = range.getBoundingClientRect();
-      const rect =
+      const anchorRect =
         rangeRect.width === 0 && rangeRect.height === 0
           ? container.getBoundingClientRect()
           : rangeRect;
 
+      const payload: PronPopoverPayload = exactSpan
+        ? (() => {
+            const badge = badgeForSpan(exactSpan);
+            return {
+              mode: "span",
+              segmentId: card.id,
+              span: exactSpan,
+              display: exactSpan.display,
+              badgeLabel: badge.label,
+              badgeTone: badge.tone,
+              draft: exactSpan.spoken,
+            };
+          })()
+        : {
+            mode: "selection",
+            segmentId: card.id,
+            displayCharStart,
+            displayCharEnd,
+            display: trimmed,
+            badgeLabel: "划词读法",
+            badgeTone: "amber",
+            draft: trimmed,
+          };
+
+      const menuW = 208;
+      const menuH = 84;
+      const clientX = e.clientX || anchorRect.left;
+      const clientY = e.clientY || anchorRect.bottom + 4;
+      const x = Math.max(12, Math.min(window.innerWidth - menuW - 12, clientX));
+      const y = Math.max(12, Math.min(window.innerHeight - menuH - 12, clientY));
+
       setSelectedSegId(card.id);
-      if (exactSpan) {
-        const badge = badgeForSpan(exactSpan);
-        openPronPopoverAt(rect, {
-          mode: "span",
-          segmentId: card.id,
-          span: exactSpan,
-          display: exactSpan.display,
-          badgeLabel: badge.label,
-          badgeTone: badge.tone,
-          draft: exactSpan.spoken,
-        });
-      } else {
-        openPronPopoverAt(rect, {
-          mode: "selection",
-          segmentId: card.id,
-          displayCharStart,
-          displayCharEnd,
-          display: trimmed,
-          badgeLabel: "划词读法",
-          badgeTone: "amber",
-          draft: trimmed,
-        });
-      }
+      setCastPopover(null);
+      setCastAddPopover(null);
+      setProjectRulesPopover(null);
+      setSpeakerMenu(null);
+      setPopoverState(null);
+      setSelectionMenu({ x, y, anchorRect, payload });
     },
-    [openPronPopoverAt],
+    [],
   );
 
   const renderCardText = (card: SegmentCardDto) => {
@@ -798,7 +831,7 @@ export function Workbench({
     return (
       <div
         className="segment-text"
-        onMouseUp={(e) => handleSegmentTextMouseUp(e, card)}
+        onContextMenu={(e) => handleSegmentTextContextMenu(e, card)}
         onDoubleClick={() => {
           setEditingSegId(card.id);
           setEditDraft(card.spokenText);
@@ -2631,6 +2664,47 @@ export function Workbench({
               </button>
             </div>
           </div>
+      )}
+
+      {selectionMenu && (
+        <div
+          ref={selectionMenuRef}
+          className="selection-context-menu"
+          style={{ left: selectionMenu.x, top: selectionMenu.y }}
+          role="menu"
+          data-testid="text-selection-menu"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="selection-context-item"
+            onClick={() => {
+              const { anchorRect, payload } = selectionMenu;
+              setSelectionMenu(null);
+              openPronPopoverAt(anchorRect, payload);
+            }}
+            data-testid="selection-menu-pronunciation"
+          >
+            <BookOpen size={12.5} />
+            <span className="selection-context-label">修改「{selectionMenu.payload.display}」读法…</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="selection-context-item"
+            onClick={() => {
+              const text = selectionMenu.payload.display;
+              if (navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(text).catch(() => {});
+              }
+              setSelectionMenu(null);
+            }}
+            data-testid="selection-menu-copy"
+          >
+            <Copy size={12.5} />
+            <span className="selection-context-label">复制文本</span>
+          </button>
+        </div>
       )}
 
       {speakerMenu && (() => {

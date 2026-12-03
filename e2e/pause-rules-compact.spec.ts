@@ -41,6 +41,30 @@ async function selectPhraseInSegment(page: Page, segmentId: string, phrase: stri
   expect(ok).toBe(true);
 }
 
+async function openSelectionContextMenu(page: Page, segmentId: string) {
+  const ok = await page.evaluate((segId) => {
+    const container = document.querySelector(
+      `[data-testid="segment-row-${segId}"] .segment-text`,
+    );
+    if (!container) return false;
+    const sel = window.getSelection();
+    const rect =
+      sel && sel.rangeCount > 0
+        ? sel.getRangeAt(0).getBoundingClientRect()
+        : container.getBoundingClientRect();
+    container.dispatchEvent(
+      new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: Math.round(rect.left + rect.width / 2),
+        clientY: Math.round(rect.top + rect.height / 2),
+      }),
+    );
+    return true;
+  }, segmentId);
+  expect(ok).toBe(true);
+}
+
 test.describe("Compact rows, pause wait, project pronunciation rules & text selection", () => {
   test("1. Compact minimal script rows have zero inline strips/ids, <=96px height, zero shift, and Inspector waveform", async ({
     page,
@@ -154,13 +178,25 @@ test.describe("Compact rows, pause wait, project pronunciation rules & text sele
     await expect(page.getByTestId("inspector-tts-text")).not.toContainText("五点二零");
   });
 
-  test("4. Text-selection pronunciation override supports inline and project-scoped saves", async ({
+  test("4. Text-selection pronunciation override requires right-click context menu before editing", async ({
     page,
   }) => {
     await bootApp(page);
 
-    await selectPhraseInSegment(page, "seg-001", "欢迎回来");
     const popover = page.getByTestId("pron-popover");
+    const contextMenu = page.getByTestId("text-selection-menu");
+
+    await selectPhraseInSegment(page, "seg-001", "欢迎回来");
+    await expect(popover).toHaveCount(0);
+    await expect(contextMenu).toHaveCount(0);
+
+    await openSelectionContextMenu(page, "seg-001");
+    await expect(contextMenu).toBeVisible();
+    await expect(page.getByTestId("selection-menu-pronunciation")).toContainText("欢迎回来");
+    await expect(page.getByTestId("selection-menu-copy")).toBeVisible();
+
+    await page.getByTestId("selection-menu-pronunciation").click();
+    await expect(contextMenu).toHaveCount(0);
     await expect(popover).toBeVisible();
     await expect(page.getByTestId("pron-popover-term")).toHaveText("欢迎回来");
 
@@ -172,6 +208,10 @@ test.describe("Compact rows, pause wait, project pronunciation rules & text sele
     await expect(page.getByTestId("inspector-tts-text")).toContainText("欢迎回家");
 
     await selectPhraseInSegment(page, "seg-001", "推理速度");
+    await expect(popover).toHaveCount(0);
+    await openSelectionContextMenu(page, "seg-001");
+    await expect(contextMenu).toBeVisible();
+    await page.getByTestId("selection-menu-pronunciation").click();
     await expect(popover).toBeVisible();
     await expect(page.getByTestId("pron-popover-term")).toHaveText("推理速度");
 
