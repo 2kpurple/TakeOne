@@ -269,6 +269,7 @@ export function App() {
               if (res) {
                 setAuditionsByVoice((prev) => ({ ...prev, [voiceId]: res }));
               }
+              return res;
             }}
             onReadAudioDataUrl={(audioPath) => backend.readAudioDataUrl(audioPath)}
             onFreezeDesigned={async (params) => {

@@ -164,19 +164,52 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
     await expect(page.getByTestId("inspector")).toBeVisible();
   });
 
-  test("5. Voice Bank instant audition and one-click VoiceDesign freeze", async ({ page }) => {
+  test("5. Voice Bank card grid, inline card audition, drawer, and VoiceDesign freeze", async ({ page }) => {
     await bootApp(page, 1440, 900);
 
     await page.getByTestId("sidebar-voice-bank").click();
     await expect(page.getByTestId("voicebank-view")).toBeVisible();
+    await expect(page.getByTestId("voicebank-grid")).toBeVisible();
+    await expect(page.getByTestId("voicebank-drawer")).toHaveCount(0);
 
-    // First selected voice is cloned (host-lin): verify stored master reference player is visible & playable
+    // Card-level direct audition: cloned voice plays stored reference audio without opening drawer
+    const hostCardPlay = page.getByTestId("voice-card-play-host-lin");
+    await hostCardPlay.click();
+    await expect(hostCardPlay).toHaveClass(/active/);
+    await expect(page.getByTestId("voicebank-drawer")).toHaveCount(0);
+    await hostCardPlay.click();
+    await expect(hostCardPlay).not.toHaveClass(/active/);
+
+    // Card-level direct audition: preset voice synthesizes on demand and auto-plays without opening drawer
+    const presetCardPlay = page.getByTestId("voice-card-play-serena-studio");
+    await presetCardPlay.click();
+    await expect(presetCardPlay).toHaveClass(/active/);
+    await expect(page.getByTestId("voicebank-drawer")).toHaveCount(0);
+    await presetCardPlay.click();
+    await expect(presetCardPlay).not.toHaveClass(/active/);
+    await saveShot(page, "06-voicebank-cards.png");
+
+    // Category filter pills filter visible cards
+    await page.getByTestId("voicebank-filter-designed").click();
+    await expect(page.getByTestId("voice-item-narrator-warm")).toBeVisible();
+    await expect(page.getByTestId("voice-item-host-lin")).toHaveCount(0);
+    await page.getByTestId("voicebank-filter-all").click();
+
+    // Clicking a cloned voice card opens the slide-over drawer with stored master reference player
+    await page.getByTestId("voice-item-host-lin").click();
+    await expect(page.getByTestId("voicebank-drawer")).toBeVisible();
     await expect(page.getByTestId("voicebank-ref-player")).toBeVisible();
     await page.getByTestId("voicebank-ref-play-btn").click();
     await expect(page.getByTestId("voicebank-ref-play-btn")).toHaveClass(/active/);
     await page.getByTestId("voicebank-ref-play-btn").click();
 
+    // Escape closes the drawer
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("voicebank-drawer")).toHaveCount(0);
+
+    // Open designed voice drawer, audition, and freeze
     await page.getByTestId("voice-item-narrator-warm").click();
+    await expect(page.getByTestId("voicebank-drawer")).toBeVisible();
     await expect(page.getByTestId("voicebank-freeze-callout")).toBeVisible();
 
     await page.getByTestId("voicebank-audition-btn").click();
@@ -189,6 +222,8 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
 
     // New frozen cloned voice appears and sidebar badge increments from 3 to 4
     await expect(page.getByTestId("sidebar-voice-bank")).toContainText("4");
+    await page.getByTestId("voicebank-drawer-close").click();
+    await expect(page.getByTestId("voicebank-drawer")).toHaveCount(0);
 
     // Test importing a master audio file for voice cloning + one-click ASR
     await page.getByTestId("voicebank-import-clone-btn").click();

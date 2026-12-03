@@ -1,11 +1,13 @@
 import {
   AudioWaveform,
   FileAudio,
+  Loader2,
   Mic,
   Moon,
   Pause,
   Play,
   Plus,
+  Search,
   Snowflake,
   Sparkles,
   Sun,
@@ -14,7 +16,7 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { analyzePronunciationLocal, isTauriRuntime } from "../api/backend";
 import type {
   AppearanceMode,
@@ -34,7 +36,7 @@ interface VoiceBankProps {
   auditionsByVoice: Record<string, VoiceAuditionResult>;
   onChangeAccent: (a: ThemeAccent) => void;
   onToggleAppearance: () => void;
-  onAudition: (voiceId: string, text: string) => Promise<void>;
+  onAudition: (voiceId: string, text: string) => Promise<VoiceAuditionResult | undefined>;
   onReadAudioDataUrl: (audioPath: string) => Promise<string>;
   onFreezeDesigned: (params: {
     sourceId: string;
@@ -64,11 +66,43 @@ interface VoiceBankProps {
   onDeleteVoice: (voiceId: string) => Promise<void>;
 }
 
+type VoiceCategory = "cloned" | "designed" | "preset";
+type CategoryFilter = "all" | VoiceCategory;
+
+interface ActiveAudioState {
+  voiceId: string;
+  kind: "audition" | "ref";
+  progress: number;
+}
+
 const AUDITION_PRESETS = [
   { label: "数字实测", text: "欢迎回来，今天我们来实测本地 5.20 版本语音引擎，推理速度提升了 30%，而且完全离线运行。" },
   { label: "中英混排", text: "TakeOne 基于 Qwen3-TTS 与 ForcedAligner，修改任意一句台词即可增量重录并自动对齐字幕。" },
   { label: "口播开场", text: "大家好，这期视频我们不聊虚的，直接上手看真实工作流里最省时间的三件事。" },
 ];
+
+const CARD_WAVEFORM_BARS = 30;
+const PLACEHOLDER_PEAKS = Array.from({ length: CARD_WAVEFORM_BARS }, (_, i) => {
+  const wave = Math.sin(i * 0.55) * 0.16 + Math.cos(i * 0.25) * 0.1;
+  return Number(Math.max(0.18, Math.min(0.62, 0.36 + wave)).toFixed(2));
+});
+
+function downsamplePeaks(peaks: number[], targetCount: number): number[] {
+  if (peaks.length === 0) return PLACEHOLDER_PEAKS;
+  if (peaks.length <= targetCount) return peaks;
+  const out: number[] = [];
+  const step = peaks.length / targetCount;
+  for (let i = 0; i < targetCount; i++) {
+    const start = Math.floor(i * step);
+    const end = Math.max(start + 1, Math.floor((i + 1) * step));
+    let maxVal = 0;
+    for (let j = start; j < end && j < peaks.length; j++) {
+      if (peaks[j] > maxVal) maxVal = peaks[j];
+    }
+    out.push(maxVal);
+  }
+  return out;
+}
 
 function basenameNoExt(filePath: string): string {
   const parts = filePath.split(/[\\/]/);
@@ -76,7 +110,13 @@ function basenameNoExt(filePath: string): string {
   return file.replace(/\.[^.]+$/, "");
 }
 
-function voiceMeta(voice: VoiceProfile): { category: "cloned" | "designed" | "preset"; tag: string; model: string; summary: string } {
+function voiceMeta(voice: VoiceProfile): {
+  category: VoiceCategory;
+  tag: string;
+  model: string;
+  summary: string;
+  accentColor: string;
+} {
   if ("cloned" in voice.source) {
     const refText = voice.source.cloned.referenceText.trim();
     return {
@@ -88,6 +128,7 @@ function voiceMeta(voice: VoiceProfile): { category: "cloned" | "designed" | "pr
           ? "Qwen3-TTS Base · 高保真 ICL 母带克隆"
           : "Qwen3-TTS Base · 纯声纹 X-Vector 克隆",
       summary: refText ? `参考文本：${refText}` : `参考母带：${voice.source.cloned.referenceAudioFile}`,
+      accentColor: "var(--status-teal)",
     };
   }
   if ("designed" in voice.source) {
@@ -96,6 +137,7 @@ function voiceMeta(voice: VoiceProfile): { category: "cloned" | "designed" | "pr
       tag: "设计",
       model: "Qwen3-TTS VoiceDesign · 自然语言提示词驱动",
       summary: voice.source.designed.instruct,
+      accentColor: "var(--accent)",
     };
   }
   return {
@@ -103,6 +145,7 @@ function voiceMeta(voice: VoiceProfile): { category: "cloned" | "designed" | "pr
     tag: voice.source.preset.voiceID,
     model: `Qwen3-TTS CustomVoice · 内置预设 ${voice.source.preset.voiceID}`,
     summary: voice.source.preset.defaultInstruct || "Qwen3-TTS CustomVoice 原生内置音色",
+    accentColor: "#2272E5",
   };
 }
 
@@ -126,14 +169,21 @@ export function VoiceBank({
   onAddDesigned,
   onDeleteVoice,
 }: VoiceBankProps) {
-  const [selectedId, setSelectedId] = useState<string>(voices[0]?.id ?? "");
+  const [drawerVoiceId, setDrawerVoiceId] = useState<string | null>(null);
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+
   const [auditionText, setAuditionText] = useState(AUDITION_PRESETS[0].text);
   const [isAuditioning, setIsAuditioning] = useState(false);
-  const [isPlayingAudition, setIsPlayingAudition] = useState(false);
-  const [auditionProgress, setAuditionProgress] = useState(0);
-  const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
-  const auditionTimerRef = useRef<number | null>(null);
+  const [cardSynthesizingId, setCardSynthesizingId] = useState<string | null>(null);
 
+  // Unified active voice playback (shared seamlessly between cards and drawer)
+  const [activeAudio, setActiveAudio] = useState<ActiveAudioState | null>(null);
+  const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceTimerRef = useRef<number | null>(null);
+  const playSeqRef = useRef(0);
+
+  // Add / Clone modal state
   const [addModal, setAddModal] = useState<"clone" | "preset" | "designed" | null>(null);
   const [draftName, setDraftName] = useState("");
   const [draftInstruct, setDraftInstruct] = useState("");
@@ -154,26 +204,23 @@ export function VoiceBank({
   const masterAudioRef = useRef<HTMLAudioElement | null>(null);
   const masterTimerRef = useRef<number | null>(null);
 
-  // Stored reference master audio player for selected Cloned voice
+  // Stored reference master audio cache for Cloned voices
   const [refCache, setRefCache] = useState<Record<string, AudioImportInspection>>({});
-  const [isPlayingRef, setIsPlayingRef] = useState(false);
-  const [refProgress, setRefProgress] = useState(0);
-  const refAudioRef = useRef<HTMLAudioElement | null>(null);
-  const refTimerRef = useRef<number | null>(null);
 
-  const stopAuditionPlayback = () => {
-    if (auditionTimerRef.current !== null) {
-      window.clearInterval(auditionTimerRef.current);
-      auditionTimerRef.current = null;
+  const stopVoicePlayback = useCallback(() => {
+    playSeqRef.current += 1;
+    if (voiceTimerRef.current !== null) {
+      window.clearInterval(voiceTimerRef.current);
+      voiceTimerRef.current = null;
     }
-    if (auditionAudioRef.current) {
-      auditionAudioRef.current.pause();
-      auditionAudioRef.current = null;
+    if (voiceAudioRef.current) {
+      voiceAudioRef.current.pause();
+      voiceAudioRef.current = null;
     }
-    setIsPlayingAudition(false);
-  };
+    setActiveAudio(null);
+  }, []);
 
-  const stopMasterPlayback = () => {
+  const stopMasterPlayback = useCallback(() => {
     if (masterTimerRef.current !== null) {
       window.clearInterval(masterTimerRef.current);
       masterTimerRef.current = null;
@@ -183,101 +230,196 @@ export function VoiceBank({
       masterAudioRef.current = null;
     }
     setIsPlayingMaster(false);
-  };
-
-  const stopRefPlayback = () => {
-    if (refTimerRef.current !== null) {
-      window.clearInterval(refTimerRef.current);
-      refTimerRef.current = null;
-    }
-    if (refAudioRef.current) {
-      refAudioRef.current.pause();
-      refAudioRef.current = null;
-    }
-    setIsPlayingRef(false);
-  };
-
-  useEffect(() => {
-    stopAuditionPlayback();
-    stopRefPlayback();
-    setAuditionProgress(0);
-    setRefProgress(0);
-  }, [selectedId]);
+  }, []);
 
   useEffect(
     () => () => {
-      stopAuditionPlayback();
+      stopVoicePlayback();
       stopMasterPlayback();
-      stopRefPlayback();
     },
-    [],
+    [stopVoicePlayback, stopMasterPlayback],
   );
 
-  const selected = voices.find((v) => v.id === selectedId) ?? voices[0] ?? null;
-
+  // Pre-inspect cloned voice references so cards display real waveforms & durations immediately
   useEffect(() => {
-    if (!selected || !("cloned" in selected.source)) return;
-    if (refCache[selected.id]) return;
     let cancelled = false;
-    void onInspectVoiceReference(selected.id)
-      .then((info) => {
-        if (!cancelled) {
-          setRefCache((prev) => ({ ...prev, [selected.id]: info }));
-        }
-      })
-      .catch(() => {});
+    const pending = voices.filter((v) => "cloned" in v.source && !refCache[v.id]);
+    if (pending.length === 0) return;
+
+    for (const v of pending) {
+      void onInspectVoiceReference(v.id)
+        .then((info) => {
+          if (!cancelled) {
+            setRefCache((prev) => (prev[v.id] ? prev : { ...prev, [v.id]: info }));
+          }
+        })
+        .catch(() => {});
+    }
     return () => {
       cancelled = true;
     };
-  }, [selected, refCache, onInspectVoiceReference]);
+  }, [voices, refCache, onInspectVoiceReference]);
 
-  const toggleRefPlay = async (info: AudioImportInspection, seekFraction?: number) => {
-    if (isPlayingRef && seekFraction === undefined) {
-      stopRefPlayback();
+  // Close drawer cleanly on Escape when no modal is blocking it
+  useEffect(() => {
+    if (!drawerVoiceId && !addModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (addModal) {
+        stopMasterPlayback();
+        setAddModal(null);
+        setCloneError(null);
+        return;
+      }
+      if (drawerVoiceId) {
+        setDrawerVoiceId(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawerVoiceId, addModal, stopMasterPlayback]);
+
+  // If the voice currently in drawer was deleted externally, close the drawer
+  const drawerVoice = useMemo(
+    () => (drawerVoiceId ? voices.find((v) => v.id === drawerVoiceId) ?? null : null),
+    [voices, drawerVoiceId],
+  );
+
+  useEffect(() => {
+    if (drawerVoiceId && !drawerVoice) {
+      setDrawerVoiceId(null);
+    }
+  }, [drawerVoiceId, drawerVoice]);
+
+  const startVoiceFilePlayback = useCallback(
+    async (
+      voiceId: string,
+      kind: "audition" | "ref",
+      audioPath: string,
+      durationMs: number,
+      seekFraction?: number,
+    ) => {
+      stopMasterPlayback();
+      stopVoicePlayback();
+      const seq = ++playSeqRef.current;
+      const startFrac = seekFraction !== undefined ? Math.max(0, Math.min(1, seekFraction)) : 0;
+      setActiveAudio({ voiceId, kind, progress: startFrac });
+
+      if (isTauriRuntime()) {
+        try {
+          const dataUrl = await onReadAudioDataUrl(audioPath);
+          if (playSeqRef.current !== seq) return;
+          const audio = new Audio(dataUrl);
+          audio.onloadedmetadata = () => {
+            if (startFrac > 0 && audio.duration > 0) {
+              audio.currentTime = startFrac * audio.duration;
+            }
+          };
+          audio.ontimeupdate = () => {
+            if (playSeqRef.current !== seq) return;
+            if (audio.duration > 0) {
+              setActiveAudio({ voiceId, kind, progress: Math.min(1, audio.currentTime / audio.duration) });
+            }
+          };
+          audio.onended = () => {
+            if (playSeqRef.current !== seq) return;
+            setActiveAudio(null);
+          };
+          voiceAudioRef.current = audio;
+          await audio.play();
+          return;
+        } catch {
+          if (playSeqRef.current !== seq) return;
+          // Fallback to deterministic timer in browser E2E mode
+        }
+      }
+
+      const dur = Math.max(600, durationMs);
+      const startWall = performance.now() - startFrac * dur;
+      voiceTimerRef.current = window.setInterval(() => {
+        if (playSeqRef.current !== seq) return;
+        const frac = Math.min(1, (performance.now() - startWall) / dur);
+        setActiveAudio({ voiceId, kind, progress: frac });
+        if (frac >= 1) {
+          stopVoicePlayback();
+        }
+      }, 60);
+    },
+    [onReadAudioDataUrl, stopMasterPlayback, stopVoicePlayback],
+  );
+
+  const handleCardQuickAudition = async (voice: VoiceProfile, seekFraction?: number) => {
+    const isPlayingThis = activeAudio?.voiceId === voice.id;
+    if (isPlayingThis && seekFraction === undefined) {
+      stopVoicePlayback();
       return;
     }
-    stopAuditionPlayback();
-    stopRefPlayback();
-    const startFrac = seekFraction !== undefined ? Math.max(0, Math.min(1, seekFraction)) : 0;
-    setIsPlayingRef(true);
-    setRefProgress(startFrac);
 
-    if (isTauriRuntime()) {
-      try {
-        const dataUrl = await onReadAudioDataUrl(info.normalizedWavPath);
-        const audio = new Audio(dataUrl);
-        audio.onloadedmetadata = () => {
-          if (startFrac > 0 && audio.duration > 0) {
-            audio.currentTime = startFrac * audio.duration;
-          }
-        };
-        audio.ontimeupdate = () => {
-          if (audio.duration > 0) {
-            setRefProgress(Math.min(1, audio.currentTime / audio.duration));
-          }
-        };
-        audio.onended = () => {
-          setIsPlayingRef(false);
-          setRefProgress(0);
-        };
-        refAudioRef.current = audio;
-        await audio.play();
-        return;
-      } catch {
-        // Fallback to deterministic timer in browser E2E mode
-      }
+    // 1. Prefer cached audition result if already synthesized
+    const cachedAudition = auditionsByVoice[voice.id];
+    if (cachedAudition) {
+      await startVoiceFilePlayback(
+        voice.id,
+        "audition",
+        cachedAudition.audioPath,
+        cachedAudition.durationMs,
+        seekFraction,
+      );
+      return;
     }
 
-    const dur = Math.max(600, info.durationMs);
-    const startWall = performance.now() - startFrac * dur;
-    refTimerRef.current = window.setInterval(() => {
-      const frac = Math.min(1, (performance.now() - startWall) / dur);
-      setRefProgress(frac);
-      if (frac >= 1) {
-        stopRefPlayback();
-        setRefProgress(0);
+    // 2. For cloned voices without an audition cache, play stored reference master audio
+    if ("cloned" in voice.source) {
+      let refInfo = refCache[voice.id];
+      if (!refInfo) {
+        try {
+          refInfo = await onInspectVoiceReference(voice.id);
+          setRefCache((prev) => ({ ...prev, [voice.id]: refInfo }));
+        } catch {
+          return;
+        }
       }
-    }, 60);
+      await startVoiceFilePlayback(
+        voice.id,
+        "ref",
+        refInfo.normalizedWavPath,
+        refInfo.durationMs,
+        seekFraction,
+      );
+      return;
+    }
+
+    // 3. For designed/preset voices without cache, synthesize default sample text on click & auto-play
+    if (cardSynthesizingId) return;
+    stopVoicePlayback();
+    setCardSynthesizingId(voice.id);
+    try {
+      const sampleText = AUDITION_PRESETS[0].text;
+      const res = await onAudition(voice.id, sampleText);
+      if (res) {
+        await startVoiceFilePlayback(voice.id, "audition", res.audioPath, res.durationMs);
+      }
+    } finally {
+      setCardSynthesizingId((curr) => (curr === voice.id ? null : curr));
+    }
+  };
+
+  const toggleRefPlay = async (voiceId: string, info: AudioImportInspection, seekFraction?: number) => {
+    const isPlayingThis = activeAudio?.voiceId === voiceId && activeAudio.kind === "ref";
+    if (isPlayingThis && seekFraction === undefined) {
+      stopVoicePlayback();
+      return;
+    }
+    await startVoiceFilePlayback(voiceId, "ref", info.normalizedWavPath, info.durationMs, seekFraction);
+  };
+
+  const toggleAuditionPlay = async (voiceId: string, res: VoiceAuditionResult, seekFraction?: number) => {
+    const isPlayingThis = activeAudio?.voiceId === voiceId && activeAudio.kind === "audition";
+    if (isPlayingThis && seekFraction === undefined) {
+      stopVoicePlayback();
+      return;
+    }
+    await startVoiceFilePlayback(voiceId, "audition", res.audioPath, res.durationMs, seekFraction);
   };
 
   const closeAddModal = () => {
@@ -342,6 +484,7 @@ export function VoiceBank({
       stopMasterPlayback();
       return;
     }
+    stopVoicePlayback();
     setIsPlayingMaster(true);
     setMasterProgress(0);
 
@@ -383,105 +526,190 @@ export function VoiceBank({
     }, 60);
   };
 
-  const toggleAuditionPlay = async (res: VoiceAuditionResult) => {
-    if (isPlayingAudition) {
-      stopAuditionPlayback();
-      return;
-    }
-    setIsPlayingAudition(true);
-    setAuditionProgress(0);
-
-    if (isTauriRuntime()) {
-      try {
-        const dataUrl = await onReadAudioDataUrl(res.audioPath);
-        const audio = new Audio(dataUrl);
-        audio.ontimeupdate = () => {
-          if (audio.duration > 0) {
-            setAuditionProgress(Math.min(1, audio.currentTime / audio.duration));
-          }
-        };
-        audio.onended = () => {
-          setIsPlayingAudition(false);
-          setAuditionProgress(1);
-        };
-        auditionAudioRef.current = audio;
-        await audio.play();
-        return;
-      } catch {
-        // Fallback to timer if WAV cannot be played in browser fixture mode
-      }
-    }
-
-    const start = performance.now();
-    const dur = Math.max(600, res.durationMs);
-    auditionTimerRef.current = window.setInterval(() => {
-      const frac = Math.min(1, (performance.now() - start) / dur);
-      setAuditionProgress(frac);
-      if (frac >= 1) {
-        stopAuditionPlayback();
-      }
-    }, 60);
-  };
-
-  const audition = selected ? auditionsByVoice[selected.id] : undefined;
-  const selectedRefInfo = selected ? refCache[selected.id] : undefined;
   const ttsPreview = analyzePronunciationLocal(auditionText, pronunciation).spokenText;
 
-  const grouped = {
-    cloned: voices.filter((v) => "cloned" in v.source),
-    designed: voices.filter((v) => "designed" in v.source),
-    preset: voices.filter((v) => "preset" in v.source),
-  };
+  const searchFiltered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return voices;
+    return voices.filter((v) => {
+      const meta = voiceMeta(v);
+      return (
+        v.displayName.toLowerCase().includes(q) ||
+        v.id.toLowerCase().includes(q) ||
+        meta.tag.toLowerCase().includes(q) ||
+        meta.summary.toLowerCase().includes(q)
+      );
+    });
+  }, [voices, searchQuery]);
 
-  const renderGroup = (title: string, sub: string, items: VoiceProfile[]) => {
-    if (items.length === 0) return null;
+  const grouped = useMemo(
+    () => ({
+      cloned: searchFiltered.filter((v) => "cloned" in v.source),
+      designed: searchFiltered.filter((v) => "designed" in v.source),
+      preset: searchFiltered.filter((v) => "preset" in v.source),
+    }),
+    [searchFiltered],
+  );
+
+  const filterTabs: { id: CategoryFilter; label: string; count: number }[] = [
+    { id: "all", label: "全部", count: searchFiltered.length },
+    { id: "cloned", label: "克隆", count: grouped.cloned.length },
+    { id: "designed", label: "设计", count: grouped.designed.length },
+    { id: "preset", label: "预设", count: grouped.preset.length },
+  ];
+
+  const renderCard = (v: VoiceProfile) => {
+    const meta = voiceMeta(v);
+    const isDrawerOpen = drawerVoice?.id === v.id;
+    const isPlaying = activeAudio?.voiceId === v.id;
+    const isSynthesizing = cardSynthesizingId === v.id;
+    const cachedAudition = auditionsByVoice[v.id];
+    const cachedRef = refCache[v.id];
+    const hasPlayableAudio = Boolean(cachedAudition || cachedRef);
+    const rawPeaks = cachedAudition?.waveformPeaks ?? cachedRef?.waveformPeaks;
+    const cardPeaks = rawPeaks ? downsamplePeaks(rawPeaks, CARD_WAVEFORM_BARS) : PLACEHOLDER_PEAKS;
+    const durationMs = cachedAudition?.durationMs ?? cachedRef?.durationMs ?? null;
+    const progress = isPlaying ? activeAudio.progress : 0;
+
+    let statusLabel = "点击试听";
+    if (isSynthesizing) {
+      statusLabel = "合成中...";
+    } else if (durationMs !== null) {
+      statusLabel = `${(durationMs / 1000).toFixed(1)}s`;
+    } else if (meta.category === "cloned") {
+      statusLabel = "母带";
+    }
+
     return (
-      <div style={{ marginBottom: 18 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", padding: "0 6px 6px", fontSize: 11.5, color: "var(--text-secondary)" }}>
-          <span>
-            <strong>{title}</strong> <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-tertiary)" }}>{sub}</span>
+      <div
+        key={v.id}
+        role="button"
+        tabIndex={0}
+        className={`voice-card ${isDrawerOpen ? "selected" : ""} ${isPlaying ? "playing" : ""}`}
+        onClick={() => setDrawerVoiceId(v.id)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setDrawerVoiceId(v.id);
+          }
+        }}
+        data-testid={`voice-item-${v.id}`}
+      >
+        <div className="voice-card-header">
+          <span
+            className="monogram"
+            style={{
+              background: `color-mix(in srgb, ${meta.accentColor} 16%, transparent)`,
+              color: meta.accentColor,
+            }}
+          >
+            {v.displayName.slice(0, 1).toUpperCase()}
           </span>
-          <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-tertiary)" }}>{items.length}</span>
+          <div className="voice-card-title-block">
+            <div className="voice-card-title-row">
+              <span className="voice-card-name">{v.displayName}</span>
+              <span className="pill-badge muted">{meta.tag}</span>
+            </div>
+            <div className="voice-card-id">{v.id}</div>
+          </div>
+          <span className="voice-card-speed">{v.defaultSpeed.toFixed(1)}x</span>
         </div>
-        {items.map((v) => {
-          const meta = voiceMeta(v);
-          const isSel = selected?.id === v.id;
-          const color = meta.category === "cloned" ? "var(--status-teal)" : meta.category === "designed" ? "var(--accent)" : "#2272E5";
-          return (
-            <button
-              key={v.id}
-              className={`voice-list-card ${isSel ? "selected" : ""}`}
-              onClick={() => setSelectedId(v.id)}
-              data-testid={`voice-item-${v.id}`}
-            >
-              <span className="monogram" style={{ background: `color-mix(in srgb, ${color} 18%, transparent)`, color }}>
-                {v.displayName.slice(0, 1).toUpperCase()}
-              </span>
-              <span style={{ minWidth: 0, flex: 1 }}>
-                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <span style={{ fontSize: 13.5, fontWeight: isSel ? 600 : 500 }}>{v.displayName}</span>
-                  <span className="pill-badge muted">{meta.tag}</span>
-                </span>
-                <span style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", marginTop: 2 }}>
-                  {meta.summary}
-                </span>
-              </span>
-              <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-tertiary)" }}>
-                {v.defaultSpeed.toFixed(1)}x
-              </span>
-            </button>
-          );
-        })}
+
+        <p className="voice-card-summary">{meta.summary}</p>
+
+        <div
+          className="voice-card-audition"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className={`circle-play-btn ${isPlaying ? "active" : !hasPlayableAudio ? "render-action" : ""}`}
+            disabled={isSynthesizing}
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleCardQuickAudition(v);
+            }}
+            title={isPlaying ? "暂停试听" : hasPlayableAudio ? "直接试听" : "合成并试听"}
+            data-testid={`voice-card-play-${v.id}`}
+          >
+            {isSynthesizing ? (
+              <Loader2 size={11} className="spin" />
+            ) : isPlaying ? (
+              <Pause size={11} />
+            ) : (
+              <Play size={11} />
+            )}
+          </button>
+
+          <div
+            className={`waveform-bars ${!rawPeaks ? "placeholder" : ""}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!hasPlayableAudio || isSynthesizing) {
+                void handleCardQuickAudition(v);
+                return;
+              }
+              const rect = e.currentTarget.getBoundingClientRect();
+              const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              void handleCardQuickAudition(v, frac);
+            }}
+          >
+            {cardPeaks.map((p, idx, arr) => (
+              <div
+                key={idx}
+                className={`waveform-bar ${progress > 0 && idx / arr.length <= progress ? "played" : ""}`}
+                style={{ height: `${Math.round(Math.max(0.18, p) * 100)}%` }}
+              />
+            ))}
+          </div>
+
+          <span className="voice-card-duration">{statusLabel}</span>
+        </div>
       </div>
     );
   };
 
+  const renderGroupSection = (title: string, sub: string, items: VoiceProfile[], showHeader: boolean) => {
+    if (items.length === 0) return null;
+    return (
+      <section className="voicebank-group" key={title}>
+        {showHeader && (
+          <div className="voicebank-group-header">
+            <span>
+              <strong>{title}</strong>{" "}
+              <span className="voicebank-group-sub">{sub}</span>
+            </span>
+            <span className="voicebank-group-count">{items.length}</span>
+          </div>
+        )}
+        <div className="voice-cards-grid">{items.map(renderCard)}</div>
+      </section>
+    );
+  };
+
+  const visibleEmpty =
+    categoryFilter === "all"
+      ? searchFiltered.length === 0
+      : grouped[categoryFilter].length === 0;
+
+  const drawerAudition = drawerVoice ? auditionsByVoice[drawerVoice.id] : undefined;
+  const drawerRefInfo = drawerVoice ? refCache[drawerVoice.id] : undefined;
+  const drawerAuditionPlaying = Boolean(
+    drawerVoice && activeAudio?.voiceId === drawerVoice.id && activeAudio.kind === "audition",
+  );
+  const drawerAuditionProgress = drawerAuditionPlaying && activeAudio ? activeAudio.progress : 0;
+  const drawerRefPlaying = Boolean(
+    drawerVoice && activeAudio?.voiceId === drawerVoice.id && activeAudio.kind === "ref",
+  );
+  const drawerRefProgress = drawerRefPlaying && activeAudio ? activeAudio.progress : 0;
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%" }} data-testid="voicebank-view">
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", position: "relative" }} data-testid="voicebank-view">
       <div className="topbar" data-tauri-drag-region>
         <div className="topbar-title-group">
           <div className="topbar-title">全局音色库</div>
-          <div className="topbar-subtitle">{voices.length} 个可用音色 · 支持母带克隆、即时试音与一键固化</div>
+          <div className="topbar-subtitle">{voices.length} 个可用音色 · 卡片直点试听，点击卡片查看详情与固化</div>
         </div>
         <div className="topbar-actions">
           <button
@@ -511,34 +739,158 @@ export function VoiceBank({
         </div>
       </div>
 
-      <div className="voicebank-body">
-        <div className="voicebank-list">
-          {renderGroup("克隆音色", "Base", grouped.cloned)}
-          {renderGroup("设计音色", "VoiceDesign", grouped.designed)}
-          {renderGroup("预设音色", "CustomVoice", grouped.preset)}
+      <div className="filter-strip voicebank-toolbar">
+        <div className="filter-pills">
+          {filterTabs.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              className={`filter-pill ${categoryFilter === tab.id ? "active" : ""}`}
+              onClick={() => setCategoryFilter(tab.id)}
+              data-testid={`voicebank-filter-${tab.id}`}
+            >
+              <span>{tab.label}</span>
+              <span className="filter-pill-count">{tab.count}</span>
+            </button>
+          ))}
         </div>
 
-        <div className="voicebank-studio">
-          {selected && (() => {
-            const meta = voiceMeta(selected);
-            const isDesigned = meta.category === "designed";
-            return (
-              <div style={{ maxWidth: 680, display: "flex", flexDirection: "column", gap: 16 }}>
+        <div className="voicebank-search-wrap">
+          <Search size={12.5} className="voicebank-search-icon" />
+          <input
+            type="text"
+            className="voicebank-search-input"
+            placeholder="搜索名称、ID 或风格提示..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            data-testid="voicebank-search-input"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="icon-mini-btn"
+              onClick={() => setSearchQuery("")}
+              title="清空搜索"
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="voicebank-grid-scroll" data-testid="voicebank-grid">
+        <div className="voicebank-grid-inner">
+          {visibleEmpty ? (
+            <div className="voicebank-empty" data-testid="voicebank-empty">
+              <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                {voices.length === 0 ? "音色库暂无音色" : "没有找到匹配的音色"}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                {voices.length === 0
+                  ? "点击右上角导入母带克隆、设计新音色或添加内置预设。"
+                  : "尝试更换搜索关键词或切换全部分类筛选。"}
+              </div>
+              {(searchQuery || categoryFilter !== "all") && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setCategoryFilter("all");
+                  }}
+                >
+                  清除筛选条件
+                </button>
+              )}
+            </div>
+          ) : categoryFilter === "all" ? (
+            <>
+              {renderGroupSection("克隆音色", "Base", grouped.cloned, true)}
+              {renderGroupSection("设计音色", "VoiceDesign", grouped.designed, true)}
+              {renderGroupSection("预设音色", "CustomVoice", grouped.preset, true)}
+            </>
+          ) : (
+            renderGroupSection(
+              categoryFilter === "cloned" ? "克隆音色" : categoryFilter === "designed" ? "设计音色" : "预设音色",
+              categoryFilter === "cloned" ? "Base" : categoryFilter === "designed" ? "VoiceDesign" : "CustomVoice",
+              grouped[categoryFilter],
+              false,
+            )
+          )}
+        </div>
+      </div>
+
+      {/* Slide-over Voice Detail Drawer */}
+      {drawerVoice && (() => {
+        const meta = voiceMeta(drawerVoice);
+        const isDesigned = meta.category === "designed";
+        return (
+          <div
+            className="voice-drawer-backdrop"
+            onClick={() => setDrawerVoiceId(null)}
+            data-testid="voicebank-drawer-backdrop"
+          >
+            <aside
+              className="voice-drawer"
+              onClick={(e) => e.stopPropagation()}
+              data-testid="voicebank-drawer"
+            >
+              <div className="voice-drawer-topbar">
+                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                  音色详情与试音台
+                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    onClick={async () => {
+                      const targetId = drawerVoice.id;
+                      if (activeAudio?.voiceId === targetId) {
+                        stopVoicePlayback();
+                      }
+                      await onDeleteVoice(targetId);
+                      setDrawerVoiceId((curr) => (curr === targetId ? null : curr));
+                    }}
+                    title="删除音色"
+                    data-testid="voicebank-delete-btn"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-mini-btn"
+                    onClick={() => setDrawerVoiceId(null)}
+                    title="关闭抽屉 (Esc)"
+                    data-testid="voicebank-drawer-close"
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="voice-drawer-content">
                 <div className="inspector-card" style={{ padding: 18 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                    <span className="monogram" style={{ width: 44, height: 44, fontSize: 17, background: "var(--accent-soft)", color: "var(--accent)" }}>
-                      {selected.displayName.slice(0, 1).toUpperCase()}
+                    <span
+                      className="monogram"
+                      style={{
+                        width: 44,
+                        height: 44,
+                        fontSize: 17,
+                        background: `color-mix(in srgb, ${meta.accentColor} 16%, transparent)`,
+                        color: meta.accentColor,
+                      }}
+                    >
+                      {drawerVoice.displayName.slice(0, 1).toUpperCase()}
                     </span>
-                    <div style={{ flex: 1 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <span style={{ fontSize: 17, fontWeight: 600 }}>{selected.displayName}</span>
-                        <span className="take-chip">{selected.id}</span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 17, fontWeight: 600 }}>{drawerVoice.displayName}</span>
+                        <span className="take-chip">{drawerVoice.id}</span>
+                        <span className="take-chip">{drawerVoice.defaultSpeed.toFixed(1)}x</span>
                       </div>
                       <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>{meta.model}</div>
                     </div>
-                    <button className="btn-icon" onClick={() => onDeleteVoice(selected.id)} title="删除音色">
-                      <Trash2 size={13} />
-                    </button>
                   </div>
 
                   <div className="tts-quote-block">
@@ -546,7 +898,7 @@ export function VoiceBank({
                     <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>{meta.summary}</div>
                   </div>
 
-                  {meta.category === "cloned" && selectedRefInfo && (
+                  {meta.category === "cloned" && drawerRefInfo && (
                     <div
                       style={{
                         display: "flex",
@@ -559,12 +911,13 @@ export function VoiceBank({
                       data-testid="voicebank-ref-player"
                     >
                       <button
-                        className={`circle-play-btn ${isPlayingRef ? "active" : ""}`}
-                        onClick={() => void toggleRefPlay(selectedRefInfo)}
+                        type="button"
+                        className={`circle-play-btn ${drawerRefPlaying ? "active" : ""}`}
+                        onClick={() => void toggleRefPlay(drawerVoice.id, drawerRefInfo)}
                         title="播放 / 暂停母带参考原声"
                         data-testid="voicebank-ref-play-btn"
                       >
-                        {isPlayingRef ? <Pause size={11} /> : <Play size={11} />}
+                        {drawerRefPlaying ? <Pause size={11} /> : <Play size={11} />}
                       </button>
                       <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
                         母带原声
@@ -574,29 +927,30 @@ export function VoiceBank({
                         onClick={(e) => {
                           const rect = e.currentTarget.getBoundingClientRect();
                           const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                          void toggleRefPlay(selectedRefInfo, frac);
+                          void toggleRefPlay(drawerVoice.id, drawerRefInfo, frac);
                         }}
                       >
-                        {selectedRefInfo.waveformPeaks.map((p, idx, arr) => (
+                        {drawerRefInfo.waveformPeaks.map((p, idx, arr) => (
                           <div
                             key={idx}
-                            className={`waveform-bar ${refProgress > 0 && idx / arr.length <= refProgress ? "played" : ""}`}
+                            className={`waveform-bar ${drawerRefProgress > 0 && idx / arr.length <= drawerRefProgress ? "played" : ""}`}
                             style={{ height: `${Math.round(Math.max(0.18, p) * 100)}%` }}
                           />
                         ))}
                       </div>
-                      <span className="duration-mono">{(selectedRefInfo.durationMs / 1000).toFixed(1)}s</span>
+                      <span className="duration-mono">{(drawerRefInfo.durationMs / 1000).toFixed(1)}s</span>
                     </div>
                   )}
                 </div>
 
                 <div className="inspector-card" style={{ padding: 18 }}>
-                  <div className="card-title-row">
+                  <div className="card-title-row" style={{ flexWrap: "wrap", gap: 8 }}>
                     <span style={{ fontSize: 13.5 }}>即时试音台</span>
-                    <div style={{ display: "flex", gap: 6 }}>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       {AUDITION_PRESETS.map((p) => (
                         <button
                           key={p.label}
+                          type="button"
                           className="filter-pill"
                           style={{ padding: "3px 9px", fontSize: 11 }}
                           onClick={() => setAuditionText(p.text)}
@@ -621,12 +975,16 @@ export function VoiceBank({
                       读法预览：{ttsPreview}
                     </div>
                     <button
+                      type="button"
                       className="btn-primary"
                       disabled={isAuditioning || !auditionText.trim()}
                       onClick={async () => {
                         setIsAuditioning(true);
                         try {
-                          await onAudition(selected.id, auditionText);
+                          const res = await onAudition(drawerVoice.id, auditionText);
+                          if (res) {
+                            await startVoiceFilePlayback(drawerVoice.id, "audition", res.audioPath, res.durationMs);
+                          }
                         } finally {
                           setIsAuditioning(false);
                         }
@@ -638,24 +996,32 @@ export function VoiceBank({
                     </button>
                   </div>
 
-                  {audition && (
+                  {drawerAudition && (
                     <div style={{ display: "flex", alignItems: "center", gap: 10, padding: 10, borderRadius: 9, background: "var(--bg-surface)" }} data-testid="voicebank-audition-player">
                       <button
-                        className={`circle-play-btn ${isPlayingAudition ? "active" : ""}`}
-                        onClick={() => void toggleAuditionPlay(audition)}
+                        type="button"
+                        className={`circle-play-btn ${drawerAuditionPlaying ? "active" : ""}`}
+                        onClick={() => void toggleAuditionPlay(drawerVoice.id, drawerAudition)}
                       >
-                        {isPlayingAudition ? <Pause size={11} /> : <Play size={11} />}
+                        {drawerAuditionPlaying ? <Pause size={11} /> : <Play size={11} />}
                       </button>
-                      <div className="waveform-bars">
-                        {audition.waveformPeaks.map((p, idx, arr) => (
+                      <div
+                        className="waveform-bars"
+                        onClick={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                          void toggleAuditionPlay(drawerVoice.id, drawerAudition, frac);
+                        }}
+                      >
+                        {drawerAudition.waveformPeaks.map((p, idx, arr) => (
                           <div
                             key={idx}
-                            className={`waveform-bar ${auditionProgress > 0 && idx / arr.length <= auditionProgress ? "played" : ""}`}
+                            className={`waveform-bar ${drawerAuditionProgress > 0 && idx / arr.length <= drawerAuditionProgress ? "played" : ""}`}
                             style={{ height: `${Math.round(p * 100)}%` }}
                           />
                         ))}
                       </div>
-                      <span className="duration-mono">{(audition.durationMs / 1000).toFixed(1)}s</span>
+                      <span className="duration-mono">{(drawerAudition.durationMs / 1000).toFixed(1)}s</span>
                     </div>
                   )}
                 </div>
@@ -669,38 +1035,39 @@ export function VoiceBank({
                     <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
                       设计音色每次推理存在细微音色漂移。将当前满意的试音样音固化为克隆音色，可在整期长视频中保持高度稳定一致的人声质感。
                     </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                       <button
+                        type="button"
                         className="btn-primary"
-                        disabled={!audition}
+                        disabled={!drawerAudition}
                         onClick={async () => {
-                          if (!audition) return;
-                          const newId = `${selected.id}-frozen-${Date.now().toString().slice(-3)}`;
+                          if (!drawerAudition) return;
+                          const newId = `${drawerVoice.id}-frozen-${Date.now().toString().slice(-3)}`;
                           await onFreezeDesigned({
-                            sourceId: selected.id,
+                            sourceId: drawerVoice.id,
                             newId,
-                            displayName: `${selected.displayName} (固化)`,
-                            sampleAudioPath: audition.audioPath,
-                            referenceText: audition.text,
+                            displayName: `${drawerVoice.displayName} (固化)`,
+                            sampleAudioPath: drawerAudition.audioPath,
+                            referenceText: drawerAudition.text,
                           });
-                          setSelectedId(newId);
+                          setDrawerVoiceId(newId);
                         }}
                         data-testid="voicebank-freeze-btn"
                       >
                         <Snowflake size={12} />
-                        <span>{audition ? "用当前试音一键固化" : "请先点击上方合成试音"}</span>
+                        <span>{drawerAudition ? "用当前试音一键固化" : "请先点击上方合成试音"}</span>
                       </button>
-                      {audition && (
+                      {drawerAudition && (
                         <span style={{ fontSize: 11, color: "var(--status-green)" }}>已自动填充试音 WAV 与台词</span>
                       )}
                     </div>
                   </div>
                 )}
               </div>
-            );
-          })()}
-        </div>
-      </div>
+            </aside>
+          </div>
+        );
+      })()}
 
       {/* Import Master Audio for Voice Cloning Modal */}
       {addModal === "clone" && (
@@ -882,7 +1249,7 @@ export function VoiceBank({
                       trimEndMs: endMs,
                     });
                     if (created) {
-                      setSelectedId(created.id);
+                      setDrawerVoiceId(created.id);
                       closeAddModal();
                     }
                   } catch (err) {
@@ -944,7 +1311,7 @@ export function VoiceBank({
                   setDraftName("");
                   setDraftInstruct("");
                   closeAddModal();
-                  setSelectedId(id);
+                  setDrawerVoiceId(id);
                 }}
               >
                 保存音色
