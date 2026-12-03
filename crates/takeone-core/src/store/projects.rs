@@ -1245,22 +1245,21 @@ impl ProjectOrchestrator {
         self.project_store.load_snapshot(project_dir, pronunciation)
     }
 
-    /// Incremental synthesis with per-segment unmapped guard and two-phase batched execution.
-    pub async fn render_project<C: AudioInferenceClient>(
+    /// Plans pending render tasks grouped by `(checkpoint_key, speaker)` buckets.
+    pub fn plan_render_tasks(
         &self,
         project_dir: &Path,
-        client: &C,
         models: &ResolvedModelSet,
         pronunciation: &PronunciationConfig,
         only_segment_id: Option<&str>,
         force_retake: bool,
-    ) -> CoreResult<WorkbenchSnapshot> {
+    ) -> CoreResult<RenderPlan> {
         let config = self.project_store.load_config(project_dir)?;
         let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let raw_script = self.project_store.load_script(project_dir)?;
         let parsed =
             ScriptParser::parse_effective(&raw_script, &config.default_speaker, &effective_pron);
-        let mut manifest = self.project_store.load_manifest(project_dir, &config.id)?;
+        let manifest = self.project_store.load_manifest(project_dir, &config.id)?;
         let voices_by_id: BTreeMap<String, VoiceProfile> = self
             .voice_store
             .list()
@@ -1271,7 +1270,7 @@ impl ProjectOrchestrator {
 
         let mut skipped_unmapped_speakers = Vec::new();
         let mut skipped_set = HashSet::new();
-        let mut pending: Vec<PendingRenderTask> = Vec::new();
+        let mut pending: Vec<PlannedRenderTask> = Vec::new();
 
         if let Some(target_id) = only_segment_id {
             let seg = parsed
@@ -1289,8 +1288,13 @@ impl ProjectOrchestrator {
             let sync_state =
                 evaluate_segment_sync_state(project_dir, seg, Some(&resolved), selected_take);
             if force_retake || sync_state != SegmentSyncState::UpToDate {
-                pending.push(PendingRenderTask {
+                let checkpoint_key = checkpoint_group_key(&resolved.voice.source, models);
+                pending.push(PlannedRenderTask {
+                    project_id: config.id.clone(),
+                    project_name: config.name.clone(),
+                    project_dir: project_dir.to_path_buf(),
                     seg: seg.clone(),
+                    checkpoint_key,
                     resolved,
                 });
             }
@@ -1310,8 +1314,13 @@ impl ProjectOrchestrator {
                 let sync_state =
                     evaluate_segment_sync_state(project_dir, seg, Some(&resolved), selected_take);
                 if force_retake || sync_state != SegmentSyncState::UpToDate {
-                    pending.push(PendingRenderTask {
+                    let checkpoint_key = checkpoint_group_key(&resolved.voice.source, models);
+                    pending.push(PlannedRenderTask {
+                        project_id: config.id.clone(),
+                        project_name: config.name.clone(),
+                        project_dir: project_dir.to_path_buf(),
                         seg: seg.clone(),
+                        checkpoint_key,
                         resolved,
                     });
                 }
@@ -1320,9 +1329,9 @@ impl ProjectOrchestrator {
 
         let mut checkpoint_order: Vec<String> = Vec::new();
         let mut checkpoint_speakers: HashMap<String, Vec<String>> = HashMap::new();
-        let mut buckets: HashMap<(String, String), Vec<PendingRenderTask>> = HashMap::new();
+        let mut buckets: HashMap<(String, String), Vec<PlannedRenderTask>> = HashMap::new();
         for task in pending {
-            let ck = checkpoint_group_key(&task.resolved.voice.source, models);
+            let ck = task.checkpoint_key.clone();
             if !checkpoint_speakers.contains_key(&ck) {
                 checkpoint_order.push(ck.clone());
                 checkpoint_speakers.insert(ck.clone(), Vec::new());
@@ -1337,117 +1346,177 @@ impl ProjectOrchestrator {
                 .push(task);
         }
 
-        let mut pending_alignments: Vec<PendingAlignmentTask> = Vec::new();
-
+        let mut ordered_tasks = Vec::new();
         for ck in checkpoint_order {
             let speakers = checkpoint_speakers.remove(&ck).unwrap_or_default();
             for sp in speakers {
-                let tasks = buckets.remove(&(ck.clone(), sp)).unwrap_or_default();
-                for task in tasks {
-                    let existing_idx = manifest.segments.iter().position(|e| e.id == task.seg.id);
-                    let next_take_num = existing_idx
-                        .map(|i| {
-                            manifest.segments[i]
-                                .takes
-                                .iter()
-                                .filter_map(|t| {
-                                    t.id.strip_prefix("take-").and_then(|n| n.parse::<usize>().ok())
-                                })
-                                .max()
-                                .unwrap_or(0)
-                                + 1
-                        })
-                        .unwrap_or(1);
-                    let take_id = format!("take-{:02}", next_take_num);
-
-                    let (take_record, stats) = self
-                        .synthesize_segment_tts_with_retry(
-                            project_dir,
-                            &task.seg,
-                            &task.resolved,
-                            &take_id,
-                            client,
-                            models,
-                        )
-                        .await?;
-
-                    let rel_align = format!("takes/{}/{}.align.json", task.seg.id, take_id);
-                    pending_alignments.push(PendingAlignmentTask {
-                        segment_id: task.seg.id.clone(),
-                        take_id: take_record.id.clone(),
-                        audio_path: project_dir.join(&take_record.audio_file),
-                        rel_align: rel_align.clone(),
-                        align_path: project_dir.join(&rel_align),
-                        resolved_tts_text: task.seg.resolved_tts_text.clone(),
-                        language: aligner_language_for_voice(task.resolved.voice.language.as_deref()),
-                        stats,
-                    });
-
-                    if let Some(idx) = existing_idx {
-                        manifest.segments[idx].content_fingerprint =
-                            task.resolved.synthesis_fingerprint.clone();
-                        manifest.segments[idx].selected_take_id = Some(take_record.id.clone());
-                        manifest.segments[idx].takes.push(take_record);
-                    } else {
-                        manifest.segments.push(SegmentManifestEntry {
-                            id: task.seg.id.clone(),
-                            content_fingerprint: task.resolved.synthesis_fingerprint.clone(),
-                            selected_take_id: Some(take_record.id.clone()),
-                            takes: vec![take_record],
-                        });
-                    }
-                    manifest.updated_at = Utc::now();
-                    self.project_store.save_manifest(&manifest, project_dir)?;
+                if let Some(tasks) = buckets.remove(&(ck.clone(), sp)) {
+                    ordered_tasks.extend(tasks);
                 }
             }
         }
 
-        if let Some(ref aligner) = models.aligner {
-            if !pending_alignments.is_empty() {
-                let mut manifest_dirty = false;
-                for item in pending_alignments {
-                    let align_req = AlignRequest {
-                        model_id: aligner.id.clone(),
-                        audio_path: item.audio_path,
-                        text: item.resolved_tts_text.clone(),
-                        language: item.language,
-                    };
-                    if let Ok(words) = client.align(&align_req).await {
-                        if !words.is_empty() {
-                            let _ = atomic_write_json(&item.align_path, &words);
-                            let qc_warnings = QualityChecker::evaluate(
-                                &item.resolved_tts_text,
-                                item.stats.duration_ms,
-                                item.stats.peak,
-                                item.stats.head_silence_ms,
-                                item.stats.tail_silence_ms,
-                                &words,
-                            );
-                            if let Some(entry) = manifest
-                                .segments
-                                .iter_mut()
-                                .find(|e| e.id == item.segment_id)
-                            {
-                                if let Some(take) =
-                                    entry.takes.iter_mut().find(|t| t.id == item.take_id)
-                                {
-                                    take.align_file = Some(item.rel_align);
-                                    take.qc_warnings = qc_warnings;
-                                    manifest_dirty = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                if manifest_dirty {
-                    manifest.updated_at = Utc::now();
-                    self.project_store.save_manifest(&manifest, project_dir)?;
-                }
+        Ok(RenderPlan {
+            project_id: config.id,
+            project_name: config.name,
+            project_dir: project_dir.to_path_buf(),
+            tasks: ordered_tasks,
+            skipped_unmapped_speakers,
+        })
+    }
+
+    pub async fn synthesize_one_task<C: AudioInferenceClient>(
+        &self,
+        task: &PlannedRenderTask,
+        client: &C,
+        models: &ResolvedModelSet,
+    ) -> CoreResult<(TakeRecord, PendingAlignmentTask)> {
+        let take_id = {
+            let manifest = self
+                .project_store
+                .load_manifest(&task.project_dir, &task.project_id)?;
+            let next_take_num = manifest
+                .segments
+                .iter()
+                .find(|e| e.id == task.seg.id)
+                .map(|entry| {
+                    entry
+                        .takes
+                        .iter()
+                        .filter_map(|t| {
+                            t.id.strip_prefix("take-").and_then(|n| n.parse::<usize>().ok())
+                        })
+                        .max()
+                        .unwrap_or(0)
+                        + 1
+                })
+                .unwrap_or(1);
+            format!("take-{:02}", next_take_num)
+        };
+
+        let (take_record, stats) = self
+            .synthesize_segment_tts_with_retry(
+                &task.project_dir,
+                &task.seg,
+                &task.resolved,
+                &take_id,
+                client,
+                models,
+            )
+            .await?;
+
+        let rel_align = format!("takes/{}/{}.align.json", task.seg.id, take_id);
+        let align_task = PendingAlignmentTask {
+            project_dir: task.project_dir.clone(),
+            segment_id: task.seg.id.clone(),
+            take_id: take_record.id.clone(),
+            audio_path: task.project_dir.join(&take_record.audio_file),
+            rel_align: rel_align.clone(),
+            align_path: task.project_dir.join(&rel_align),
+            resolved_tts_text: task.seg.resolved_tts_text.clone(),
+            language: aligner_language_for_voice(task.resolved.voice.language.as_deref()),
+            stats,
+        };
+
+        let mut manifest = self
+            .project_store
+            .load_manifest(&task.project_dir, &task.project_id)?;
+        if let Some(entry) = manifest.segments.iter_mut().find(|e| e.id == task.seg.id) {
+            entry.content_fingerprint = task.resolved.synthesis_fingerprint.clone();
+            entry.selected_take_id = Some(take_record.id.clone());
+            entry.takes.push(take_record.clone());
+        } else {
+            manifest.segments.push(SegmentManifestEntry {
+                id: task.seg.id.clone(),
+                content_fingerprint: task.resolved.synthesis_fingerprint.clone(),
+                selected_take_id: Some(take_record.id.clone()),
+                takes: vec![take_record.clone()],
+            });
+        }
+        manifest.updated_at = Utc::now();
+        self.project_store
+            .save_manifest(&manifest, &task.project_dir)?;
+
+        Ok((take_record, align_task))
+    }
+
+    pub async fn align_one_task<C: AudioInferenceClient>(
+        &self,
+        project_dir: &Path,
+        item: &PendingAlignmentTask,
+        client: &C,
+        models: &ResolvedModelSet,
+    ) -> CoreResult<bool> {
+        let Some(ref aligner) = models.aligner else {
+            return Ok(false);
+        };
+        let align_req = AlignRequest {
+            model_id: aligner.id.clone(),
+            audio_path: item.audio_path.clone(),
+            text: item.resolved_tts_text.clone(),
+            language: item.language.clone(),
+        };
+        let Ok(words) = client.align(&align_req).await else {
+            return Ok(false);
+        };
+        if words.is_empty() || atomic_write_json(&item.align_path, &words).is_err() {
+            return Ok(false);
+        }
+
+        let qc_warnings = QualityChecker::evaluate(
+            &item.resolved_tts_text,
+            item.stats.duration_ms,
+            item.stats.peak,
+            item.stats.head_silence_ms,
+            item.stats.tail_silence_ms,
+            &words,
+        );
+        let config = self.project_store.load_config(project_dir)?;
+        let mut manifest = self.project_store.load_manifest(project_dir, &config.id)?;
+        let mut updated = false;
+        if let Some(entry) = manifest.segments.iter_mut().find(|e| e.id == item.segment_id) {
+            if let Some(take) = entry.takes.iter_mut().find(|t| t.id == item.take_id) {
+                take.align_file = Some(item.rel_align.clone());
+                take.qc_warnings = qc_warnings;
+                updated = true;
             }
+        }
+        if updated {
+            manifest.updated_at = Utc::now();
+            self.project_store.save_manifest(&manifest, project_dir)?;
+        }
+        Ok(updated)
+    }
+
+    /// Incremental synthesis with per-segment unmapped guard and two-phase batched execution.
+    pub async fn render_project<C: AudioInferenceClient>(
+        &self,
+        project_dir: &Path,
+        client: &C,
+        models: &ResolvedModelSet,
+        pronunciation: &PronunciationConfig,
+        only_segment_id: Option<&str>,
+        force_retake: bool,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        let plan = self.plan_render_tasks(
+            project_dir,
+            models,
+            pronunciation,
+            only_segment_id,
+            force_retake,
+        )?;
+        let mut pending_alignments = Vec::with_capacity(plan.tasks.len());
+
+        for task in &plan.tasks {
+            let (_, align_item) = self.synthesize_one_task(task, client, models).await?;
+            pending_alignments.push(align_item);
+        }
+        for item in &pending_alignments {
+            let _ = self.align_one_task(project_dir, item, client, models).await?;
         }
 
         let mut snapshot = self.project_store.load_snapshot(project_dir, pronunciation)?;
-        snapshot.skipped_unmapped_speakers = skipped_unmapped_speakers;
+        snapshot.skipped_unmapped_speakers = plan.skipped_unmapped_speakers;
         Ok(snapshot)
     }
 
@@ -1887,27 +1956,44 @@ impl ProjectOrchestrator {
     }
 }
 
-struct ResolvedSegmentVoice {
-    voice: VoiceProfile,
-    effective_speed: f64,
-    effective_instruct: Option<String>,
-    synthesis_fingerprint: String,
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedSegmentVoice {
+    pub(crate) voice: VoiceProfile,
+    pub(crate) effective_speed: f64,
+    pub(crate) effective_instruct: Option<String>,
+    pub(crate) synthesis_fingerprint: String,
 }
 
-struct PendingRenderTask {
-    seg: ScriptSegment,
-    resolved: ResolvedSegmentVoice,
+#[derive(Debug, Clone)]
+pub struct PlannedRenderTask {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_dir: PathBuf,
+    pub seg: ScriptSegment,
+    pub checkpoint_key: String,
+    pub(crate) resolved: ResolvedSegmentVoice,
 }
 
-struct PendingAlignmentTask {
-    segment_id: String,
-    take_id: String,
-    audio_path: PathBuf,
-    rel_align: String,
-    align_path: PathBuf,
-    resolved_tts_text: String,
-    language: String,
-    stats: WavAnalysis,
+#[derive(Debug, Clone)]
+pub struct RenderPlan {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_dir: PathBuf,
+    pub tasks: Vec<PlannedRenderTask>,
+    pub skipped_unmapped_speakers: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingAlignmentTask {
+    pub project_dir: PathBuf,
+    pub segment_id: String,
+    pub take_id: String,
+    pub audio_path: PathBuf,
+    pub rel_align: String,
+    pub align_path: PathBuf,
+    pub resolved_tts_text: String,
+    pub language: String,
+    pub stats: WavAnalysis,
 }
 
 fn resolve_segment_voice(

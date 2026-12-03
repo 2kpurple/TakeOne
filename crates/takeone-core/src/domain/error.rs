@@ -29,6 +29,9 @@ pub enum CoreError {
     #[error("Unmapped speaker(s): {0}")]
     UnmappedSpeakers(String),
 
+    #[error("{0}")]
+    RenderLocked(String),
+
     #[error("Missing selected take for segment '{0}'")]
     MissingSelectedTake(String),
 
