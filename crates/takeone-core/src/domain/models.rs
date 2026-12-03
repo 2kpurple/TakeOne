@@ -86,18 +86,33 @@ impl VoiceSource {
             Self::Designed { .. } => Qwen3TtsVariant::VoiceDesign,
         }
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum VoiceScope {
-    Global,
-    ProjectPrivate,
-}
+    pub fn is_cloned(&self) -> bool {
+        matches!(self, Self::Cloned { .. })
+    }
 
-impl Default for VoiceScope {
-    fn default() -> Self {
-        Self::Global
+    pub fn effective_instruct(&self, override_instruct: Option<&str>) -> Option<String> {
+        let clean_override = override_instruct.map(str::trim).filter(|s| !s.is_empty());
+        match self {
+            Self::Cloned { .. } => None,
+            Self::Preset {
+                default_instruct, ..
+            } => clean_override.map(String::from).or_else(|| {
+                default_instruct
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            }),
+            Self::Designed { instruct } => {
+                let base = instruct.trim();
+                match clean_override {
+                    Some(extra) if !base.is_empty() => Some(format!("{}，{}", base, extra)),
+                    Some(extra) => Some(extra.to_string()),
+                    None => Some(base.to_string()),
+                }
+            }
+        }
     }
 }
 
@@ -107,8 +122,6 @@ pub struct VoiceProfile {
     pub id: String,
     pub display_name: String,
     pub source: VoiceSource,
-    #[serde(default)]
-    pub scope: VoiceScope,
     #[serde(default = "default_speed")]
     pub default_speed: f64,
     #[serde(default)]
@@ -155,6 +168,8 @@ impl Default for MasteringConfig {
     }
 }
 
+pub const DEFAULT_SPEAKER_NAME: &str = "旁白";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectConfig {
@@ -162,12 +177,10 @@ pub struct ProjectConfig {
     pub schema_version: i32,
     pub id: String,
     pub name: String,
-    #[serde(rename = "defaultVoiceID")]
-    pub default_voice_id: String,
+    #[serde(default = "default_speaker_name")]
+    pub default_speaker: String,
     #[serde(default)]
     pub cast: BTreeMap<String, CastAssignment>,
-    #[serde(default)]
-    pub private_voices: Vec<VoiceProfile>,
     #[serde(default = "default_pause_ms")]
     pub default_pause_ms: i32,
     #[serde(default)]
@@ -180,16 +193,21 @@ fn default_schema_version() -> i32 {
     1
 }
 
+fn default_speaker_name() -> String {
+    DEFAULT_SPEAKER_NAME.to_string()
+}
+
 fn default_pause_ms() -> i32 {
     300
 }
 
 impl ProjectConfig {
-    pub fn voice_id_for_speaker(&self, speaker: Option<&str>) -> Option<&str> {
-        match speaker {
-            None => Some(self.default_voice_id.as_str()),
-            Some(name) => self.cast.get(name).map(|c| c.voice_id.as_str()),
-        }
+    pub fn cast_for_speaker(&self, speaker: &str) -> Option<&CastAssignment> {
+        self.cast.get(speaker)
+    }
+
+    pub fn voice_id_for_speaker(&self, speaker: &str) -> Option<&str> {
+        self.cast.get(speaker).map(|c| c.voice_id.as_str())
     }
 }
 
@@ -348,6 +366,7 @@ impl ModelFamilyParams {
             request_options.insert("top_k".into(), serde_json::json!(20));
             request_options.insert("repetition_penalty".into(), serde_json::json!(1.05));
             session_options.insert("mem_saver".into(), serde_json::json!(true));
+            session_options.insert("voice_prompt_cache_slots".into(), serde_json::json!(8));
         }
         Self {
             request_options,

@@ -5,9 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::domain::{
-    CoreError, CoreResult, CustomVoiceId, VoiceProfile, VoiceScope, VoiceSource,
-};
+use crate::domain::{CoreError, CoreResult, CustomVoiceId, VoiceProfile, VoiceSource};
 use crate::store::audio::AudioProcessor;
 use crate::store::paths::{atomic_write_json, TakeOnePaths};
 
@@ -223,7 +221,6 @@ impl VoiceBankStore {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty()),
             },
-            scope: VoiceScope::Global,
             default_speed: 1.0,
             language: Some("zh".to_string()),
             notes: None,
@@ -295,7 +292,6 @@ impl VoiceBankStore {
                 reference_text: reference_text.trim().to_string(),
                 frozen_from_design,
             },
-            scope: VoiceScope::Global,
             default_speed: 1.0,
             language: Some("zh".to_string()),
             notes: None,
@@ -324,7 +320,6 @@ impl VoiceBankStore {
             source: VoiceSource::Designed {
                 instruct: instruct.trim().to_string(),
             },
-            scope: VoiceScope::Global,
             default_speed: 1.0,
             language: Some("zh".to_string()),
             notes: None,

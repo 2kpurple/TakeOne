@@ -214,7 +214,7 @@ async fn update_segment(
     state: State<'_, AppRuntime>,
     project_id: String,
     segment_id: String,
-    speaker: Option<String>,
+    speaker: String,
     spoken_text: String,
     directives: SegmentDirectives,
 ) -> Result<WorkbenchSnapshot, String> {
@@ -238,7 +238,7 @@ async fn update_segment(
 async fn add_segment(
     state: State<'_, AppRuntime>,
     project_id: String,
-    speaker: Option<String>,
+    speaker: String,
     spoken_text: String,
 ) -> Result<WorkbenchSnapshot, String> {
     let paths = state.paths.lock().await.clone();
@@ -266,18 +266,58 @@ async fn delete_segment(
 }
 
 #[tauri::command]
-async fn assign_speaker(
+async fn upsert_cast_assignment(
     state: State<'_, AppRuntime>,
     project_id: String,
-    speaker: Option<String>,
+    speaker: String,
     voice_id: String,
+    speed: Option<f64>,
+    instruct: Option<String>,
 ) -> Result<WorkbenchSnapshot, String> {
     let paths = state.paths.lock().await.clone();
     let settings = TakeOnePaths::load_settings(&paths.settings_file);
     let store = ProjectStore::new(paths.clone());
     let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
     let orch = ProjectOrchestrator::new(paths);
-    orch.assign_speaker(&dir, speaker.as_deref(), &voice_id, &settings.pronunciation)
+    orch.upsert_cast_assignment(
+        &dir,
+        speaker,
+        voice_id,
+        speed,
+        instruct,
+        &settings.pronunciation,
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
+async fn rename_speaker(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    old_speaker: String,
+    new_speaker: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.rename_speaker(&dir, old_speaker, new_speaker, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn delete_speaker(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    speaker: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.delete_speaker(&dir, speaker, &settings.pronunciation)
         .map_err(map_err)
 }
 
@@ -891,7 +931,9 @@ pub fn run() {
             update_segment,
             add_segment,
             delete_segment,
-            assign_speaker,
+            upsert_cast_assignment,
+            rename_speaker,
+            delete_speaker,
             select_take,
             delete_take,
             apply_inline_override,

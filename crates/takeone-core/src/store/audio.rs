@@ -1,6 +1,6 @@
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,7 +22,7 @@ pub struct WavAnalysis {
 #[derive(Debug, Clone)]
 pub struct MasterSegmentInput {
     pub segment_id: String,
-    pub speaker: Option<String>,
+    pub speaker: String,
     pub wav_path: PathBuf,
     pub pause_after_ms: i32,
 }
@@ -224,11 +224,10 @@ impl AudioProcessor {
 
         fs::create_dir_all(export_dir)?;
         let target_sr = 24_000u32;
-        let mut master_samples: Vec<f32> = Vec::new();
-        let mut timings = Vec::with_capacity(inputs.len());
-        let mut processed_segments: Vec<(String, Option<String>, usize, Vec<f32>)> = Vec::new();
+        let mut prepared: Vec<(String, String, Vec<f32>, i32, i32)> =
+            Vec::with_capacity(inputs.len());
 
-        for (idx, item) in inputs.iter().enumerate() {
+        for item in inputs {
             let (raw_samples, sr) = Self::read_mono_f32(&item.wav_path)?;
             let mut samples = Self::resample_linear(&raw_samples, sr, target_sr);
 
@@ -261,45 +260,99 @@ impl AudioProcessor {
                 }
             }
 
+            prepared.push((
+                item.segment_id.clone(),
+                item.speaker.clone(),
+                samples,
+                item.pause_after_ms,
+                head_trim_ms,
+            ));
+        }
+
+        if mastering.enabled {
+            let mut speaker_energy: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+            for (_, speaker, samples, _, _) in &prepared {
+                if samples.is_empty() {
+                    continue;
+                }
+                let entry = speaker_energy.entry(speaker.clone()).or_insert((0.0, 0));
+                for &s in samples {
+                    let v = s as f64;
+                    entry.0 += v * v;
+                }
+                entry.1 += samples.len();
+            }
+
+            let mut speaker_gains: BTreeMap<String, f32> = BTreeMap::new();
+            for (speaker, (sum_sq, count)) in speaker_energy {
+                let rms = if count > 0 {
+                    (sum_sq / count as f64).sqrt()
+                } else {
+                    0.0
+                };
+                let gain = if rms > 1e-7 {
+                    let approx_lufs = 20.0 * rms.log10() - 0.691;
+                    if approx_lufs > -60.0 {
+                        let gain_db = mastering.target_lufs - approx_lufs;
+                        10.0f64.powf(gain_db / 20.0).clamp(0.25, 4.0) as f32
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                };
+                speaker_gains.insert(speaker, gain);
+            }
+
+            for (_, speaker, samples, _, _) in &mut prepared {
+                let gain = speaker_gains.get(speaker).copied().unwrap_or(1.0);
+                if (gain - 1.0).abs() > 1e-5 {
+                    for s in samples.iter_mut() {
+                        *s *= gain;
+                    }
+                }
+            }
+        }
+
+        let mut master_samples: Vec<f32> = Vec::new();
+        let mut timings = Vec::with_capacity(prepared.len());
+        let mut processed_segments: Vec<(String, String, usize, Vec<f32>)> =
+            Vec::with_capacity(prepared.len());
+        let segment_count = prepared.len();
+
+        for (idx, (segment_id, speaker, samples, pause_after_ms, head_trim_ms)) in
+            prepared.into_iter().enumerate()
+        {
             let start_frame = master_samples.len();
             let start_ms = ((start_frame as f64 / target_sr as f64) * 1000.0).round() as i32;
             let duration_ms = ((samples.len() as f64 / target_sr as f64) * 1000.0).round() as i32;
 
             timings.push(MasterSegmentTiming {
-                segment_id: item.segment_id.clone(),
+                segment_id: segment_id.clone(),
                 start_ms,
                 duration_ms,
                 head_trim_ms,
             });
-            processed_segments.push((
-                item.segment_id.clone(),
-                item.speaker.clone(),
-                start_frame,
-                samples.clone(),
-            ));
-
             master_samples.extend_from_slice(&samples);
-            if idx + 1 < inputs.len() && item.pause_after_ms > 0 {
-                let pause_frames = ((target_sr as u64 * item.pause_after_ms as u64) / 1000) as usize;
+            processed_segments.push((segment_id, speaker, start_frame, samples));
+
+            if idx + 1 < segment_count && pause_after_ms > 0 {
+                let pause_frames = ((target_sr as u64 * pause_after_ms as u64) / 1000) as usize;
                 master_samples.extend(std::iter::repeat_n(0.0f32, pause_frames));
             }
         }
 
-        // Loudness normalization toward target LUFS + gentle peak ceiling (-1 dBFS)
-        let mut master_gain = 1.0f32;
+        let ceiling = 0.891f32;
+        let mut ceiling_gain = 1.0f32;
         if mastering.enabled && !master_samples.is_empty() {
-            let stats = Self::analyze_samples(&master_samples, target_sr);
-            if stats.approx_lufs > -60.0 {
-                let gain_db = (mastering.target_lufs - stats.approx_lufs).clamp(-12.0, 18.0);
-                master_gain = 10.0f64.powf(gain_db / 20.0) as f32;
-                let max_after = stats.peak as f32 * master_gain;
-                let ceiling = 0.891f32; // -1 dBFS
-                if max_after > ceiling && max_after > 0.0 {
-                    master_gain *= ceiling / max_after;
-                }
-                for s in &mut master_samples {
-                    *s = (*s * master_gain).clamp(-ceiling, ceiling);
-                }
+            let global_peak = master_samples
+                .iter()
+                .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+            if global_peak > ceiling && global_peak > 0.0 {
+                ceiling_gain = ceiling / global_peak;
+            }
+            for s in &mut master_samples {
+                *s = (*s * ceiling_gain).clamp(-ceiling, ceiling);
             }
         }
 
@@ -308,16 +361,24 @@ impl AudioProcessor {
 
         let mut stem_paths = Vec::new();
         let total_frames = master_samples.len();
+        let clamp_stem = |sample: f32| {
+            if mastering.enabled {
+                (sample * ceiling_gain).clamp(-ceiling, ceiling)
+            } else {
+                sample.clamp(-1.0, 1.0)
+            }
+        };
         match stem_mode {
             StemExportMode::None => {}
             StemExportMode::PerSegment => {
                 let stems_dir = export_dir.join("stems");
+                Self::clear_wav_files(&stems_dir)?;
                 fs::create_dir_all(&stems_dir)?;
                 for (seg_id, _, start_frame, seg_samples) in &processed_segments {
                     let mut track = vec![0.0f32; total_frames];
                     for (i, &s) in seg_samples.iter().enumerate() {
                         if start_frame + i < total_frames {
-                            track[start_frame + i] = (s * master_gain).clamp(-0.891, 0.891);
+                            track[start_frame + i] = clamp_stem(s);
                         }
                     }
                     let path = stems_dir.join(format!("{}.wav", seg_id));
@@ -327,22 +388,29 @@ impl AudioProcessor {
             }
             StemExportMode::PerSpeaker => {
                 let stems_dir = export_dir.join("stems");
+                Self::clear_wav_files(&stems_dir)?;
                 fs::create_dir_all(&stems_dir)?;
                 let mut by_speaker: BTreeMap<String, Vec<f32>> = BTreeMap::new();
                 for (_, speaker, start_frame, seg_samples) in &processed_segments {
-                    let key = speaker.clone().unwrap_or_else(|| "default".to_string());
                     let track = by_speaker
-                        .entry(key)
+                        .entry(speaker.clone())
                         .or_insert_with(|| vec![0.0f32; total_frames]);
                     for (i, &s) in seg_samples.iter().enumerate() {
                         if start_frame + i < total_frames {
-                            track[start_frame + i] = (s * master_gain).clamp(-0.891, 0.891);
+                            track[start_frame + i] = clamp_stem(s);
                         }
                     }
                 }
+                let mut used_slugs = HashSet::new();
                 for (speaker, track) in by_speaker {
-                    let safe = crate::domain::slug_id(&speaker, "speaker");
-                    let path = stems_dir.join(format!("speaker-{}.wav", safe));
+                    let base = crate::domain::slug_id(&speaker, "speaker");
+                    let mut candidate = base.clone();
+                    let mut suffix = 2usize;
+                    while !used_slugs.insert(candidate.clone()) {
+                        candidate = format!("{}-{}", base, suffix);
+                        suffix += 1;
+                    }
+                    let path = stems_dir.join(format!("speaker-{}.wav", candidate));
                     Self::write_mono_pcm16(&track, target_sr, &path)?;
                     stem_paths.push(path);
                 }
@@ -356,6 +424,24 @@ impl AudioProcessor {
             total_duration_ms,
             timings,
         })
+    }
+
+    fn clear_wav_files(dir: &Path) -> CoreResult<()> {
+        if !dir.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(dir)?.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("wav"))
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(())
     }
 
     /// Pitch-preserving time-stretch (`加速不变调` / `减速不变调`) to simulate speaking rate
@@ -523,7 +609,7 @@ mod tests {
         let res = AudioProcessor::master_and_concatenate(
             &[MasterSegmentInput {
                 segment_id: "seg-001".into(),
-                speaker: Some("主持人".into()),
+                speaker: "主持人".into(),
                 wav_path,
                 pause_after_ms: 0,
             }],
@@ -569,5 +655,88 @@ mod tests {
         AudioProcessor::time_stretch_pitch_preserving(&in_wav, &out_wav, 1.25).unwrap();
         let stats = AudioProcessor::analyze_wav(&out_wav).unwrap();
         assert!(stats.duration_ms >= 750 && stats.duration_ms <= 850);
+    }
+
+    #[test]
+    fn per_speaker_loudness_leveling_stale_stem_cleanup_and_slug_dedup() {
+        let dir = tempdir().unwrap();
+        let sr = 24_000u32;
+        let frames = sr as usize / 2;
+
+        let make_tone = |amp: f32, hz: f32| -> Vec<f32> {
+            (0..frames)
+                .map(|i| amp * (2.0 * std::f32::consts::PI * hz * i as f32 / sr as f32).sin())
+                .collect()
+        };
+
+        let quiet_wav = dir.path().join("quiet.wav");
+        let loud_wav = dir.path().join("loud.wav");
+        AudioProcessor::write_mono_pcm16(&make_tone(0.08, 300.0), sr, &quiet_wav).unwrap();
+        AudioProcessor::write_mono_pcm16(&make_tone(0.55, 440.0), sr, &loud_wav).unwrap();
+
+        let export_dir = dir.path().join("export");
+        let stems_dir = export_dir.join("stems");
+        fs::create_dir_all(&stems_dir).unwrap();
+        let stale_stem = stems_dir.join("speaker-stale.wav");
+        AudioProcessor::write_mono_pcm16(&make_tone(0.1, 200.0), sr, &stale_stem).unwrap();
+        assert!(stale_stem.exists());
+
+        let res = AudioProcessor::master_and_concatenate(
+            &[
+                MasterSegmentInput {
+                    segment_id: "seg-001".into(),
+                    speaker: "A/B".into(),
+                    wav_path: quiet_wav,
+                    pause_after_ms: 100,
+                },
+                MasterSegmentInput {
+                    segment_id: "seg-002".into(),
+                    speaker: "A_B".into(),
+                    wav_path: loud_wav,
+                    pause_after_ms: 0,
+                },
+            ],
+            &export_dir,
+            &MasteringConfig::default(),
+            StemExportMode::PerSpeaker,
+        )
+        .unwrap();
+
+        assert!(!stale_stem.exists());
+        assert_eq!(res.stem_paths.len(), 2);
+        let mut names: Vec<String> = res
+            .stem_paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["speaker-a-b-2.wav", "speaker-a-b.wav"]);
+
+        let (master_samples, _) = AudioProcessor::read_mono_f32(&res.master_wav_path).unwrap();
+        let peak = master_samples
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(peak <= 0.895, "peak exceeded -1 dBFS ceiling: {}", peak);
+
+        let s0_start = (res.timings[0].start_ms as usize * sr as usize) / 1000;
+        let s0_len = (res.timings[0].duration_ms as usize * sr as usize) / 1000;
+        let s1_start = (res.timings[1].start_ms as usize * sr as usize) / 1000;
+        let s1_len = (res.timings[1].duration_ms as usize * sr as usize) / 1000;
+        let lufs0 = AudioProcessor::analyze_samples(
+            &master_samples[s0_start..(s0_start + s0_len).min(master_samples.len())],
+            sr,
+        )
+        .approx_lufs;
+        let lufs1 = AudioProcessor::analyze_samples(
+            &master_samples[s1_start..(s1_start + s1_len).min(master_samples.len())],
+            sr,
+        )
+        .approx_lufs;
+        assert!(
+            (lufs0 - lufs1).abs() < 1.5,
+            "expected per-speaker loudness leveled, got {:.2} vs {:.2} LUFS",
+            lufs0,
+            lufs1
+        );
     }
 }

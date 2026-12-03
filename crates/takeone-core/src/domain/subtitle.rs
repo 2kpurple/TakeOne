@@ -7,8 +7,7 @@ use super::models::{AlignedWord, QcWarning};
 pub struct ExportSegmentTimelineInput {
     pub segment_id: String,
     pub take_id: String,
-    #[serde(default)]
-    pub speaker: Option<String>,
+    pub speaker: String,
     pub display_text: String,
     pub start_ms: i32,
     pub duration_ms: i32,
@@ -22,19 +21,28 @@ pub struct ExportSegmentTimelineInput {
 pub struct TimelineSegmentEntry {
     pub segment_id: String,
     pub take_id: String,
-    #[serde(default)]
-    pub speaker: Option<String>,
+    pub speaker: String,
     pub text: String,
     pub start_ms: i32,
     pub end_ms: i32,
     pub pause_after_ms: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportWordEntry {
+    pub segment_id: String,
+    pub speaker: String,
+    pub word: String,
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportedArtifacts {
     pub srt: String,
-    pub words: Vec<AlignedWord>,
+    pub words: Vec<ExportWordEntry>,
     pub timeline: Vec<TimelineSegmentEntry>,
 }
 
@@ -72,10 +80,12 @@ impl SubtitleExporter {
                     .max((w.start_ms - item.head_trim_ms).max(0) + 1)
                     .min(item.duration_ms.max(1))
                     + item.start_ms;
-                all_words.push(AlignedWord {
+                all_words.push(ExportWordEntry {
+                    segment_id: item.segment_id.clone(),
+                    speaker: item.speaker.clone(),
                     word: w.word.clone(),
-                    start_ms: shifted_start,
-                    end_ms: shifted_end,
+                    start_ms: shifted_start.max(0) as u32,
+                    end_ms: shifted_end.max(0) as u32,
                 });
             }
         }
@@ -174,7 +184,7 @@ mod tests {
         let out = SubtitleExporter::build(&[ExportSegmentTimelineInput {
             segment_id: "seg-001".into(),
             take_id: "take-01".into(),
-            speaker: Some("主持人".into()),
+            speaker: "主持人".into(),
             display_text: "今天实测 5.20 版本，提升 30%。".into(),
             start_ms: 1_000,
             duration_ms: 2_500,
@@ -190,8 +200,15 @@ mod tests {
         assert!(out.srt.contains("00:00:01,000 --> 00:00:03,500"));
         assert!(out.srt.contains("5.20"));
         assert!(out.srt.contains("30%"));
+        assert_eq!(out.words[0].segment_id, "seg-001");
+        assert_eq!(out.words[0].speaker, "主持人");
         assert_eq!(out.words[0].start_ms, 1_300);
         assert_eq!(out.words[0].end_ms, 1_900);
+        let serialized = serde_json::to_value(&out.words[0]).unwrap();
+        assert_eq!(serialized["segmentId"], "seg-001");
+        assert_eq!(serialized["speaker"], "主持人");
+        assert_eq!(serialized["startMs"], 1_300);
+        assert_eq!(serialized["endMs"], 1_900);
     }
 
     #[test]

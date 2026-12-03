@@ -3,7 +3,52 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
+use super::error::{CoreError, CoreResult};
+use super::models::DEFAULT_SPEAKER_NAME;
 use super::pronunciation::{PronunciationConfig, PronunciationNormalizer};
+
+pub fn validate_speaker_name(raw: &str) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation {
+            field: "speaker".into(),
+            detail: "角色名不能为空".into(),
+        });
+    }
+    if trimmed.chars().count() > 24 {
+        return Err(CoreError::Validation {
+            field: "speaker".into(),
+            detail: "角色名不能超过 24 个字符".into(),
+        });
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c == '[' || c == ']') {
+        return Err(CoreError::Validation {
+            field: "speaker".into(),
+            detail: "角色名不能包含空白或方括号".into(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn compute_synthesis_fingerprint(
+    resolved_tts_text: &str,
+    voice_id: &str,
+    effective_speed: f64,
+    effective_instruct: Option<&str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update("v2\n");
+    hasher.update(voice_id);
+    hasher.update("\n");
+    hasher.update(resolved_tts_text);
+    hasher.update("\n");
+    hasher.update(format!("speed={:.4}", effective_speed));
+    hasher.update("\n");
+    if let Some(inst) = effective_instruct.map(str::trim).filter(|s| !s.is_empty()) {
+        hasher.update(format!("instruct={}", inst));
+    }
+    hex::encode(hasher.finalize())
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,8 +74,7 @@ pub struct ScriptSegment {
     pub index: usize,
     #[serde(default)]
     pub section_title: Option<String>,
-    #[serde(default)]
-    pub speaker: Option<String>,
+    pub speaker: String,
     pub raw_markdown: String,
     pub spoken_text: String,
     pub display_text: String,
@@ -64,8 +108,7 @@ pub struct ParsedScript {
 pub struct ScriptSegmentDraft {
     #[serde(default)]
     pub section_title: Option<String>,
-    #[serde(default)]
-    pub speaker: Option<String>,
+    pub speaker: String,
     pub spoken_text: String,
     #[serde(default)]
     pub directives: SegmentDirectives,
@@ -78,16 +121,28 @@ fn bracket_regex() -> &'static Regex {
 
 fn speaker_prefix_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^([^\s:：\[\]#]{1,24})\s*[:：]\s*(.+)$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?s)^\[@([^\s\[\]]{1,24})\]\s*(.+)$").unwrap())
 }
 
 pub struct ScriptParser;
 
 impl ScriptParser {
-    pub fn parse(markdown: &str, pronunciation: &PronunciationConfig) -> ParsedScript {
+    pub fn parse(
+        markdown: &str,
+        default_speaker: &str,
+        pronunciation: &PronunciationConfig,
+    ) -> ParsedScript {
         let mut segments = Vec::new();
         let mut warnings = Vec::new();
         let mut current_section: Option<String> = None;
+        let fallback_speaker = {
+            let trimmed = default_speaker.trim();
+            if trimmed.is_empty() {
+                DEFAULT_SPEAKER_NAME
+            } else {
+                trimmed
+            }
+        };
 
         let normalized = markdown.replace("\r\n", "\n");
         let lines: Vec<&str> = normalized.split('\n').collect();
@@ -109,7 +164,7 @@ impl ScriptParser {
                 .join("\n");
             block.clear();
 
-            let (speaker, body) = Self::extract_speaker(&raw_markdown);
+            let (speaker, body) = Self::extract_speaker(&raw_markdown, fallback_speaker);
             let (cleaned_body, directives) =
                 Self::extract_directives(&body, start_line, warnings);
             let spoken_text = cleaned_body.trim().to_string();
@@ -124,7 +179,7 @@ impl ScriptParser {
             let index = segments.len();
             let id = format!("seg-{:03}", index + 1);
             let fingerprint = Self::compute_fingerprint(
-                speaker.as_deref(),
+                &speaker,
                 &analysis.spoken_text,
                 &directives,
             );
@@ -166,18 +221,14 @@ impl ScriptParser {
     }
 
     pub fn compute_fingerprint(
-        speaker: Option<&str>,
+        speaker: &str,
         resolved_tts_text: &str,
         directives: &SegmentDirectives,
     ) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(speaker.unwrap_or(""));
+        hasher.update(speaker);
         hasher.update("\n");
         hasher.update(resolved_tts_text);
-        hasher.update("\n");
-        if let Some(p) = directives.pause_after_ms {
-            hasher.update(format!("pause={}", p));
-        }
         hasher.update("\n");
         if let Some(s) = directives.speed {
             hasher.update(format!("speed={:.4}", s));
@@ -189,16 +240,16 @@ impl ScriptParser {
         hex::encode(hasher.finalize())
     }
 
-    fn extract_speaker(raw: &str) -> (Option<String>, String) {
-        if let Some(caps) = speaker_prefix_regex().captures(raw) {
-            let candidate = caps.get(1).unwrap().as_str().trim();
-            let rest = caps.get(2).unwrap().as_str().trim();
-            // Avoid treating URL schemes like http:// or https:// as a speaker prefix.
-            if !candidate.eq_ignore_ascii_case("http") && !candidate.eq_ignore_ascii_case("https") {
-                return (Some(candidate.to_string()), rest.to_string());
-            }
+    fn extract_speaker(raw: &str, default_speaker: &str) -> (String, String) {
+        if let Some(rest) = raw.strip_prefix(r"\[@") {
+            return (default_speaker.to_string(), format!("[@{}", rest));
         }
-        (None, raw.to_string())
+        if let Some(caps) = speaker_prefix_regex().captures(raw) {
+            let candidate = caps.get(1).unwrap().as_str();
+            let rest = caps.get(2).unwrap().as_str().trim();
+            return (candidate.to_string(), rest.to_string());
+        }
+        (default_speaker.to_string(), raw.to_string())
     }
 
     fn extract_directives(
@@ -309,15 +360,13 @@ impl ScriptMarkdownRebuilder {
                 }
             }
 
-            let mut line = String::new();
-            if let Some(ref speaker) = draft.speaker {
-                let trimmed = speaker.trim();
-                if !trimmed.is_empty() {
-                    line.push_str(trimmed);
-                    line.push('：');
-                }
-            }
-            line.push_str(draft.spoken_text.trim());
+            let speaker = draft.speaker.trim();
+            let speaker_tag = if speaker.is_empty() {
+                DEFAULT_SPEAKER_NAME
+            } else {
+                speaker
+            };
+            let mut line = format!("[@{}] {}", speaker_tag, draft.spoken_text.trim());
 
             if let Some(pause) = draft.directives.pause_after_ms {
                 line.push_str(&format!(" [停顿 {}ms]", pause));
@@ -347,27 +396,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_headings_speakers_directives_and_inline_pronunciation() {
-        let md = "# 开场\n\n主持人：欢迎实测 [5.20|五点二零] 版本。[停顿 400ms] [语速 1.08] [情绪 沉稳]\n\n嘉宾：太赞了。";
-        let parsed = ScriptParser::parse(md, &PronunciationConfig::default());
+    fn parses_headings_bracket_speakers_directives_and_inline_pronunciation() {
+        let md = "# 开场\n\n[@主持人] 欢迎实测 [5.20|五点二零] 版本。[停顿 400ms] [语速 1.08] [情绪 沉稳]\n\n[@嘉宾] 太赞了。";
+        let parsed = ScriptParser::parse(md, "旁白", &PronunciationConfig::default());
         assert!(parsed.warnings.is_empty());
         assert_eq!(parsed.segments.len(), 2);
 
         let s0 = &parsed.segments[0];
         assert_eq!(s0.section_title.as_deref(), Some("开场"));
-        assert_eq!(s0.speaker.as_deref(), Some("主持人"));
+        assert_eq!(s0.speaker, "主持人");
         assert_eq!(s0.display_text, "欢迎实测 5.20 版本。");
         assert_eq!(s0.resolved_tts_text, "欢迎实测五点二零版本。");
         assert_eq!(s0.directives.pause_after_ms, Some(400));
         assert_eq!(s0.directives.speed, Some(1.08));
         assert_eq!(s0.directives.emotion.as_deref(), Some("沉稳"));
+        assert_eq!(parsed.segments[1].speaker, "嘉宾");
     }
 
     #[test]
-    fn fingerprint_changes_when_pronunciation_changes() {
-        let md = "实测 5.20 版本。";
-        let p_enabled = ScriptParser::parse(md, &PronunciationConfig::default());
-        let p_disabled = ScriptParser::parse(md, &PronunciationConfig::disabled());
+    fn parses_multiline_speaker_plain_text_escape_and_ignores_false_positives() {
+        let md = "\
+[@主持人] 第一行台词
+第二行台词
+
+普通旁白段落直接贴入。
+
+\\[@字面标签] 保留方括号文本。
+
+@takeone 欢迎关注 hi@takeone.app
+
+12:30 准时开播
+
+注意：冒号不再误判为角色";
+        let parsed = ScriptParser::parse(md, "旁白", &PronunciationConfig::default());
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.segments.len(), 6);
+
+        assert_eq!(parsed.segments[0].speaker, "主持人");
+        assert_eq!(parsed.segments[0].spoken_text, "第一行台词\n第二行台词");
+
+        assert_eq!(parsed.segments[1].speaker, "旁白");
+        assert_eq!(parsed.segments[1].spoken_text, "普通旁白段落直接贴入。");
+
+        assert_eq!(parsed.segments[2].speaker, "旁白");
+        assert_eq!(parsed.segments[2].spoken_text, "[@字面标签] 保留方括号文本。");
+
+        assert_eq!(parsed.segments[3].speaker, "旁白");
+        assert_eq!(parsed.segments[3].spoken_text, "@takeone 欢迎关注 hi@takeone.app");
+
+        assert_eq!(parsed.segments[4].speaker, "旁白");
+        assert_eq!(parsed.segments[4].spoken_text, "12:30 准时开播");
+
+        assert_eq!(parsed.segments[5].speaker, "旁白");
+        assert_eq!(parsed.segments[5].spoken_text, "注意：冒号不再误判为角色");
+    }
+
+    #[test]
+    fn fingerprint_excludes_pause_and_changes_on_pronunciation() {
+        let p_enabled = ScriptParser::parse("实测 5.20 版本。[停顿 200ms]", "旁白", &PronunciationConfig::default());
+        let p_longer_pause = ScriptParser::parse("实测 5.20 版本。[停顿 900ms]", "旁白", &PronunciationConfig::default());
+        let p_disabled = ScriptParser::parse("实测 5.20 版本。", "旁白", &PronunciationConfig::disabled());
+        assert_eq!(
+            p_enabled.segments[0].content_fingerprint,
+            p_longer_pause.segments[0].content_fingerprint
+        );
         assert_ne!(
             p_enabled.segments[0].content_fingerprint,
             p_disabled.segments[0].content_fingerprint
@@ -375,11 +467,11 @@ mod tests {
     }
 
     #[test]
-    fn rebuilder_roundtrips_cleanly() {
+    fn rebuilder_emits_bracket_prefix_and_roundtrips_cleanly() {
         let drafts = vec![
             ScriptSegmentDraft {
                 section_title: Some("第一章".into()),
-                speaker: Some("主持人".into()),
+                speaker: "主持人".into(),
                 spoken_text: "你好 [5.20|五点二零]".into(),
                 directives: SegmentDirectives {
                     pause_after_ms: Some(350),
@@ -389,15 +481,21 @@ mod tests {
             },
             ScriptSegmentDraft {
                 section_title: Some("第一章".into()),
-                speaker: None,
-                spoken_text: "继续看第二句。".into(),
+                speaker: "旁白".into(),
+                spoken_text: "[@字面] 继续看第二句。".into(),
                 directives: SegmentDirectives::default(),
             },
         ];
         let rebuilt = ScriptMarkdownRebuilder::rebuild(&drafts);
-        let reparsed = ScriptParser::parse(&rebuilt, &PronunciationConfig::default());
+        assert!(rebuilt.contains("[@主持人] 你好 [5.20|五点二零]"));
+        assert!(rebuilt.contains("[@旁白] [@字面] 继续看第二句。"));
+
+        let reparsed = ScriptParser::parse(&rebuilt, "旁白", &PronunciationConfig::default());
         assert_eq!(reparsed.segments.len(), 2);
+        assert_eq!(reparsed.segments[0].speaker, "主持人");
         assert_eq!(reparsed.segments[0].display_text, "你好 5.20");
         assert_eq!(reparsed.segments[0].directives.pause_after_ms, Some(350));
+        assert_eq!(reparsed.segments[1].speaker, "旁白");
+        assert_eq!(reparsed.segments[1].spoken_text, "[@字面] 继续看第二句。");
     }
 }

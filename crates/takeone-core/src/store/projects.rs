@@ -2,21 +2,22 @@ use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::domain::{
-    slug_id, AlignedWord, CastAssignment, CoreError, CoreResult, ExportSegmentTimelineInput,
-    MasteringConfig, ProjectConfig, ProjectManifest, PronunciationAnalysis, PronunciationConfig,
-    PronunciationNormalizer, PronunciationSpan, QualityChecker,
-    ScriptMarkdownRebuilder, ScriptParseWarning, ScriptParser, ScriptSegment, ScriptSegmentDraft,
-    SegmentDirectives, SegmentManifestEntry, SegmentSyncState, StemExportMode, SubtitleExporter,
-    TakeRecord, TakeSource, VoiceSource,
+    compute_synthesis_fingerprint, slug_id, validate_speaker_name, AlignedWord, CastAssignment,
+    CoreError, CoreResult, ExportSegmentTimelineInput, MasteringConfig, ProjectConfig,
+    ProjectManifest, PronunciationAnalysis, PronunciationConfig, PronunciationNormalizer,
+    PronunciationSpan, QualityChecker, ScriptMarkdownRebuilder, ScriptParseWarning, ScriptParser,
+    ScriptSegment, ScriptSegmentDraft, SegmentDirectives, SegmentManifestEntry, SegmentSyncState,
+    StemExportMode, SubtitleExporter, TakeRecord, TakeSource, VoiceProfile, VoiceSource,
+    DEFAULT_SPEAKER_NAME,
 };
 use crate::engine::{AlignRequest, AudioInferenceClient, TtsRequest, TtsVoiceMode};
-use crate::store::audio::{AudioProcessor, MasterSegmentInput};
+use crate::store::audio::{AudioProcessor, MasterSegmentInput, WavAnalysis};
 use crate::store::models::ResolvedModelSet;
 use crate::store::paths::{atomic_write_bytes, atomic_write_json, ExclusiveFileLock, TakeOnePaths};
 use crate::store::voices::VoiceBankStore;
@@ -50,13 +51,15 @@ pub struct SegmentCardDto {
     pub id: String,
     pub index: usize,
     pub section_title: Option<String>,
-    pub speaker: Option<String>,
+    pub speaker: String,
     pub speaker_color_index: usize,
     pub spoken_text: String,
     pub display_text: String,
     pub resolved_tts_text: String,
     pub directives: SegmentDirectives,
     pub resolved_voice_id: Option<String>,
+    pub effective_speed: Option<f64>,
+    pub resolved_voice_is_cloned: bool,
     pub sync_state: SegmentSyncState,
     pub selected_take_id: Option<String>,
     pub takes: Vec<TakeRecord>,
@@ -75,6 +78,8 @@ pub struct WorkbenchSnapshot {
     pub cards: Vec<SegmentCardDto>,
     pub parse_warnings: Vec<ScriptParseWarning>,
     pub unmapped_speakers: Vec<String>,
+    #[serde(default)]
+    pub skipped_unmapped_speakers: Vec<String>,
     pub ready_count: usize,
     pub pending_count: usize,
     pub qc_warning_count: usize,
@@ -118,13 +123,16 @@ impl ProjectStore {
     pub fn list_projects(&self, pronunciation: &PronunciationConfig) -> CoreResult<Vec<ProjectSummary>> {
         let mut results = Vec::new();
         let mut seen_dirs = HashSet::new();
+        let voices_by_id = self.load_voices_map();
 
         if self.paths.projects_directory.exists() {
             if let Ok(entries) = fs::read_dir(&self.paths.projects_directory) {
                 for entry in entries.flatten() {
                     let dir = entry.path();
                     if dir.is_dir() && dir.join("project.json").exists() {
-                        if let Ok(summary) = self.build_summary(&dir, false, pronunciation) {
+                        if let Ok(summary) =
+                            self.build_summary(&dir, false, pronunciation, &voices_by_id)
+                        {
                             seen_dirs.insert(dir.clone());
                             results.push(summary);
                         }
@@ -136,7 +144,7 @@ impl ProjectStore {
         for bm in self.load_bookmarks() {
             let dir = PathBuf::from(&bm.path);
             if !seen_dirs.contains(&dir) && dir.join("project.json").exists() {
-                if let Ok(summary) = self.build_summary(&dir, true, pronunciation) {
+                if let Ok(summary) = self.build_summary(&dir, true, pronunciation, &voices_by_id) {
                     seen_dirs.insert(dir);
                     results.push(summary);
                 }
@@ -145,6 +153,15 @@ impl ProjectStore {
 
         results.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(results)
+    }
+
+    fn load_voices_map(&self) -> BTreeMap<String, VoiceProfile> {
+        VoiceBankStore::new(self.paths.clone())
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| (v.id.clone(), v))
+            .collect()
     }
 
     pub fn resolve_project_dir(&self, project_id: &str) -> CoreResult<PathBuf> {
@@ -199,13 +216,25 @@ impl ProjectStore {
 
         fs::create_dir_all(&dir)?;
         let now = Utc::now();
+        let default_speaker = DEFAULT_SPEAKER_NAME.to_string();
+        let mut cast = BTreeMap::new();
+        let clean_voice_id = default_voice_id.trim();
+        if !clean_voice_id.is_empty() {
+            cast.insert(
+                default_speaker.clone(),
+                CastAssignment {
+                    voice_id: clean_voice_id.to_string(),
+                    speed: None,
+                    instruct: None,
+                },
+            );
+        }
         let config = ProjectConfig {
             schema_version: 1,
             id: id.clone(),
             name: clean_name.to_string(),
-            default_voice_id: default_voice_id.to_string(),
-            cast: BTreeMap::new(),
-            private_voices: Vec::new(),
+            default_speaker,
+            cast,
             default_pause_ms: 300,
             mastering: MasteringConfig::default(),
             created_at: now,
@@ -213,7 +242,12 @@ impl ProjectStore {
         };
         self.save_config(&config, &dir)?;
 
-        let script = initial_script.unwrap_or("");
+        const DEFAULT_INITIAL_SCRIPT: &str =
+            "# 开场\n[@旁白] 欢迎来到本期视频，今天我们来实测 TakeOne 本地配音工作台。\n";
+        let script = match initial_script {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => DEFAULT_INITIAL_SCRIPT,
+        };
         atomic_write_bytes(&dir.join("script.md"), script.as_bytes())?;
 
         let manifest = ProjectManifest {
@@ -302,8 +336,9 @@ impl ProjectStore {
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.load_config(project_dir)?;
         let raw_script = self.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw_script, pronunciation);
+        let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
         let manifest = self.load_manifest(project_dir, &config.id)?;
+        let voices_by_id = self.load_voices_map();
 
         let manifest_by_id: BTreeMap<&str, &SegmentManifestEntry> = manifest
             .segments
@@ -321,36 +356,17 @@ impl ProjectStore {
         let mut estimated_total_duration_ms = 0i32;
 
         for (i, seg) in parsed.segments.iter().enumerate() {
-            let resolved_voice_id = config
-                .voice_id_for_speaker(seg.speaker.as_deref())
-                .map(String::from);
-
+            let resolved = resolve_segment_voice(&config, &voices_by_id, seg);
             let entry = manifest_by_id.get(seg.id.as_str()).copied();
             let selected_take = entry.and_then(|e| e.selected_take());
 
-            let sync_state = if let (Some(speaker), None) = (&seg.speaker, &resolved_voice_id) {
-                if unmapped_set.insert(speaker.clone()) {
-                    unmapped_speakers.push(speaker.clone());
-                }
-                SegmentSyncState::UnmappedSpeaker(speaker.clone())
-            } else if let Some(take) = selected_take {
-                let voice_matches = match &take.source {
-                    TakeSource::Synthesized { voice_id, .. } => {
-                        resolved_voice_id.as_deref() == Some(voice_id.as_str())
-                    }
-                    TakeSource::RecordedOriginal { .. } => true,
-                };
-                if take.content_fingerprint == seg.content_fingerprint
-                    && voice_matches
-                    && project_dir.join(&take.audio_file).exists()
-                {
-                    SegmentSyncState::UpToDate
-                } else {
-                    SegmentSyncState::Stale
-                }
-            } else {
-                SegmentSyncState::Missing
-            };
+            let sync_state =
+                evaluate_segment_sync_state(project_dir, seg, resolved.as_ref(), selected_take);
+            if matches!(sync_state, SegmentSyncState::UnmappedSpeaker(_))
+                && unmapped_set.insert(seg.speaker.clone())
+            {
+                unmapped_speakers.push(seg.speaker.clone());
+            }
 
             match sync_state {
                 SegmentSyncState::UpToDate => ready_count += 1,
@@ -384,13 +400,14 @@ impl ProjectStore {
                 }
             }
 
-            let speaker_color_index = seg
-                .speaker
-                .as_deref()
-                .map(stable_color_index)
-                .unwrap_or(0);
-
+            let speaker_color_index = stable_color_index(&seg.speaker);
             let analysis = PronunciationNormalizer::analyze(&seg.spoken_text, pronunciation);
+            let resolved_voice_id = resolved.as_ref().map(|r| r.voice.id.clone());
+            let effective_speed = resolved.as_ref().map(|r| r.effective_speed);
+            let resolved_voice_is_cloned = resolved
+                .as_ref()
+                .map(|r| r.voice.source.is_cloned())
+                .unwrap_or(false);
 
             cards.push(SegmentCardDto {
                 id: seg.id.clone(),
@@ -403,6 +420,8 @@ impl ProjectStore {
                 resolved_tts_text: seg.resolved_tts_text.clone(),
                 directives: seg.directives.clone(),
                 resolved_voice_id,
+                effective_speed,
+                resolved_voice_is_cloned,
                 sync_state,
                 selected_take_id: entry.and_then(|e| e.selected_take_id.clone()),
                 takes: entry.map(|e| e.takes.clone()).unwrap_or_default(),
@@ -427,6 +446,7 @@ impl ProjectStore {
             cards,
             parse_warnings: parsed.warnings,
             unmapped_speakers,
+            skipped_unmapped_speakers: Vec::new(),
             ready_count,
             pending_count,
             qc_warning_count,
@@ -440,10 +460,11 @@ impl ProjectStore {
         dir: &Path,
         is_external: bool,
         pronunciation: &PronunciationConfig,
+        voices_by_id: &BTreeMap<String, VoiceProfile>,
     ) -> CoreResult<ProjectSummary> {
         let config = self.load_config(dir)?;
         let raw_script = self.load_script(dir)?;
-        let parsed = ScriptParser::parse(&raw_script, pronunciation);
+        let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
         let manifest = self.load_manifest(dir, &config.id)?;
         let map: BTreeMap<&str, &SegmentManifestEntry> = manifest
             .segments
@@ -454,15 +475,15 @@ impl ProjectStore {
         let mut ready = 0usize;
         let mut qc = 0usize;
         for seg in &parsed.segments {
-            if let Some(take) = map.get(seg.id.as_str()).and_then(|e| e.selected_take()) {
-                if take.content_fingerprint == seg.content_fingerprint
-                    && dir.join(&take.audio_file).exists()
-                {
-                    ready += 1;
-                }
-                if !take.qc_warnings.is_empty() {
-                    qc += 1;
-                }
+            let resolved = resolve_segment_voice(&config, voices_by_id, seg);
+            let selected_take = map.get(seg.id.as_str()).and_then(|e| e.selected_take());
+            if evaluate_segment_sync_state(dir, seg, resolved.as_ref(), selected_take)
+                == SegmentSyncState::UpToDate
+            {
+                ready += 1;
+            }
+            if selected_take.map(|t| !t.qc_warnings.is_empty()).unwrap_or(false) {
+                qc += 1;
             }
         }
 
@@ -520,13 +541,19 @@ impl ProjectOrchestrator {
         &self,
         project_dir: &Path,
         segment_id: &str,
-        speaker: Option<String>,
+        speaker: String,
         spoken_text: String,
         directives: SegmentDirectives,
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
+        let config = self.project_store.load_config(project_dir)?;
+        let resolved_speaker = if speaker.trim().is_empty() {
+            config.default_speaker.clone()
+        } else {
+            validate_speaker_name(&speaker)?
+        };
         let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw, pronunciation);
+        let parsed = ScriptParser::parse(&raw, &config.default_speaker, pronunciation);
         let mut found = false;
         let drafts: Vec<ScriptSegmentDraft> = parsed
             .segments
@@ -536,7 +563,7 @@ impl ProjectOrchestrator {
                     found = true;
                     ScriptSegmentDraft {
                         section_title: seg.section_title,
-                        speaker: speaker.clone().filter(|s| !s.trim().is_empty()),
+                        speaker: resolved_speaker.clone(),
                         spoken_text: spoken_text.clone(),
                         directives: directives.clone(),
                     }
@@ -561,12 +588,18 @@ impl ProjectOrchestrator {
     pub fn add_segment(
         &self,
         project_dir: &Path,
-        speaker: Option<String>,
+        speaker: String,
         spoken_text: String,
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
+        let config = self.project_store.load_config(project_dir)?;
+        let resolved_speaker = if speaker.trim().is_empty() {
+            config.default_speaker.clone()
+        } else {
+            validate_speaker_name(&speaker)?
+        };
         let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw, pronunciation);
+        let parsed = ScriptParser::parse(&raw, &config.default_speaker, pronunciation);
         let last_section = parsed.segments.last().and_then(|s| s.section_title.clone());
         let mut drafts: Vec<ScriptSegmentDraft> = parsed
             .segments
@@ -580,7 +613,7 @@ impl ProjectOrchestrator {
             .collect();
         drafts.push(ScriptSegmentDraft {
             section_title: last_section,
-            speaker: speaker.filter(|s| !s.trim().is_empty()),
+            speaker: resolved_speaker,
             spoken_text,
             directives: SegmentDirectives::default(),
         });
@@ -595,8 +628,9 @@ impl ProjectOrchestrator {
         segment_id: &str,
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
+        let config = self.project_store.load_config(project_dir)?;
         let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw, pronunciation);
+        let parsed = ScriptParser::parse(&raw, &config.default_speaker, pronunciation);
         let drafts: Vec<ScriptSegmentDraft> = parsed
             .segments
             .into_iter()
@@ -621,8 +655,9 @@ impl ProjectOrchestrator {
         new_spoken: &str,
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
+        let config = self.project_store.load_config(project_dir)?;
         let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw, pronunciation);
+        let parsed = ScriptParser::parse(&raw, &config.default_speaker, pronunciation);
         let seg = parsed
             .segments
             .iter()
@@ -647,8 +682,9 @@ impl ProjectOrchestrator {
         span: &PronunciationSpan,
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
+        let config = self.project_store.load_config(project_dir)?;
         let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw, pronunciation);
+        let parsed = ScriptParser::parse(&raw, &config.default_speaker, pronunciation);
         let seg = parsed
             .segments
             .iter()
@@ -665,31 +701,183 @@ impl ProjectOrchestrator {
         )
     }
 
-    pub fn assign_speaker(
+    pub fn upsert_cast_assignment(
         &self,
         project_dir: &Path,
-        speaker: Option<&str>,
-        voice_id: &str,
+        speaker: String,
+        voice_id: String,
+        speed: Option<f64>,
+        instruct: Option<String>,
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
-        let mut config = self.project_store.load_config(project_dir)?;
-        match speaker {
-            Some(name) if !name.trim().is_empty() => {
-                config.cast.insert(
-                    name.trim().to_string(),
-                    CastAssignment {
-                        voice_id: voice_id.to_string(),
-                        speed: None,
-                        instruct: None,
-                    },
-                );
-            }
-            _ => {
-                config.default_voice_id = voice_id.to_string();
+        let clean_speaker = validate_speaker_name(&speaker)?;
+        let clean_voice_id = voice_id.trim();
+        if clean_voice_id.is_empty() {
+            return Err(CoreError::Validation {
+                field: "voiceId".into(),
+                detail: "请选择全局音色".into(),
+            });
+        }
+        let _voice = self.voice_store.get(clean_voice_id)?;
+        if let Some(s) = speed {
+            if !s.is_finite() || s <= 0.0 {
+                return Err(CoreError::Validation {
+                    field: "speed".into(),
+                    detail: "角色语速必须为正数".into(),
+                });
             }
         }
-        config.updated_at = Utc::now();
-        self.project_store.save_config(&config, project_dir)?;
+        let clean_instruct = instruct
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        {
+            let _lock = ExclusiveFileLock::acquire_sync(
+                &project_dir.join(".project.lock"),
+                Duration::from_secs(10),
+            )?;
+            let mut config = self.project_store.load_config(project_dir)?;
+            config.cast.insert(
+                clean_speaker,
+                CastAssignment {
+                    voice_id: clean_voice_id.to_string(),
+                    speed,
+                    instruct: clean_instruct,
+                },
+            );
+            config.updated_at = Utc::now();
+            atomic_write_json(&project_dir.join("project.json"), &config)?;
+        }
+        self.project_store.load_snapshot(project_dir, pronunciation)
+    }
+
+    pub fn rename_speaker(
+        &self,
+        project_dir: &Path,
+        old_speaker: String,
+        new_speaker: String,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        let clean_old = old_speaker.trim();
+        if clean_old.is_empty() {
+            return Err(CoreError::Validation {
+                field: "oldSpeaker".into(),
+                detail: "原角色名不能为空".into(),
+            });
+        }
+        let clean_new = validate_speaker_name(&new_speaker)?;
+        if clean_old == clean_new {
+            return Err(CoreError::Validation {
+                field: "newSpeaker".into(),
+                detail: "新角色名不能与原角色名相同".into(),
+            });
+        }
+
+        {
+            let _lock = ExclusiveFileLock::acquire_sync(
+                &project_dir.join(".project.lock"),
+                Duration::from_secs(10),
+            )?;
+            let mut config = self.project_store.load_config(project_dir)?;
+            let raw_script = self.project_store.load_script(project_dir)?;
+            let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
+
+            if config.cast.contains_key(&clean_new)
+                || parsed.segments.iter().any(|s| s.speaker == clean_new)
+            {
+                return Err(CoreError::Validation {
+                    field: "newSpeaker".into(),
+                    detail: format!("角色 @{} 已存在", clean_new),
+                });
+            }
+
+            let exists = config.cast.contains_key(clean_old)
+                || config.default_speaker == clean_old
+                || parsed.segments.iter().any(|s| s.speaker == clean_old);
+            if !exists {
+                return Err(CoreError::Validation {
+                    field: "oldSpeaker".into(),
+                    detail: format!("角色 @{} 不存在", clean_old),
+                });
+            }
+
+            if let Some(entry) = config.cast.remove(clean_old) {
+                config.cast.insert(clean_new.clone(), entry);
+            }
+            if config.default_speaker == clean_old {
+                config.default_speaker = clean_new.clone();
+            }
+
+            let mut script_changed = false;
+            let drafts: Vec<ScriptSegmentDraft> = parsed
+                .segments
+                .into_iter()
+                .map(|seg| {
+                    let speaker = if seg.speaker == clean_old {
+                        script_changed = true;
+                        clean_new.clone()
+                    } else {
+                        seg.speaker
+                    };
+                    ScriptSegmentDraft {
+                        section_title: seg.section_title,
+                        speaker,
+                        spoken_text: seg.spoken_text,
+                        directives: seg.directives,
+                    }
+                })
+                .collect();
+            if script_changed {
+                let rebuilt = ScriptMarkdownRebuilder::rebuild(&drafts);
+                self.project_store.save_script(&rebuilt, project_dir)?;
+            }
+
+            config.updated_at = Utc::now();
+            atomic_write_json(&project_dir.join("project.json"), &config)?;
+        }
+
+        self.project_store.load_snapshot(project_dir, pronunciation)
+    }
+
+    pub fn delete_speaker(
+        &self,
+        project_dir: &Path,
+        speaker: String,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        let clean_speaker = speaker.trim();
+        if clean_speaker.is_empty() {
+            return Err(CoreError::Validation {
+                field: "speaker".into(),
+                detail: "角色名不能为空".into(),
+            });
+        }
+
+        {
+            let _lock = ExclusiveFileLock::acquire_sync(
+                &project_dir.join(".project.lock"),
+                Duration::from_secs(10),
+            )?;
+            let mut config = self.project_store.load_config(project_dir)?;
+            if clean_speaker == config.default_speaker {
+                return Err(CoreError::Validation {
+                    field: "speaker".into(),
+                    detail: "默认角色不可删除".into(),
+                });
+            }
+            let raw_script = self.project_store.load_script(project_dir)?;
+            let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
+            if parsed.segments.iter().any(|s| s.speaker == clean_speaker) {
+                return Err(CoreError::Validation {
+                    field: "speaker".into(),
+                    detail: format!("角色 @{} 仍在剧本中使用，无法删除", clean_speaker),
+                });
+            }
+            config.cast.remove(clean_speaker);
+            config.updated_at = Utc::now();
+            atomic_write_json(&project_dir.join("project.json"), &config)?;
+        }
+
         self.project_store.load_snapshot(project_dir, pronunciation)
     }
 
@@ -763,7 +951,7 @@ impl ProjectOrchestrator {
         self.project_store.load_snapshot(project_dir, pronunciation)
     }
 
-    /// Incremental synthesis: skips unchanged segments whose fingerprint matches their selected take.
+    /// Incremental synthesis with per-segment unmapped guard and two-phase batched execution.
     pub async fn render_project<C: AudioInferenceClient>(
         &self,
         project_dir: &Path,
@@ -775,100 +963,196 @@ impl ProjectOrchestrator {
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.project_store.load_config(project_dir)?;
         let raw_script = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw_script, pronunciation);
+        let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
         let mut manifest = self.project_store.load_manifest(project_dir, &config.id)?;
+        let voices_by_id: BTreeMap<String, VoiceProfile> = self
+            .voice_store
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| (v.id.clone(), v))
+            .collect();
 
-        // Guard unmapped speakers before invoking engine
-        let mut unmapped = Vec::new();
-        for seg in &parsed.segments {
-            if let Some(ref sp) = seg.speaker {
-                if !config.cast.contains_key(sp) && !unmapped.contains(sp) {
-                    unmapped.push(sp.clone());
-                }
+        let mut skipped_unmapped_speakers = Vec::new();
+        let mut skipped_set = HashSet::new();
+        let mut pending: Vec<PendingRenderTask> = Vec::new();
+
+        if let Some(target_id) = only_segment_id {
+            let seg = parsed
+                .segments
+                .iter()
+                .find(|s| s.id == target_id)
+                .ok_or_else(|| CoreError::SegmentNotFound(target_id.to_string()))?;
+            let resolved = resolve_segment_voice(&config, &voices_by_id, seg)
+                .ok_or_else(|| CoreError::UnmappedSpeakers(seg.speaker.clone()))?;
+            let selected_take = manifest
+                .segments
+                .iter()
+                .find(|e| e.id == seg.id)
+                .and_then(|e| e.selected_take());
+            let sync_state =
+                evaluate_segment_sync_state(project_dir, seg, Some(&resolved), selected_take);
+            if force_retake || sync_state != SegmentSyncState::UpToDate {
+                pending.push(PendingRenderTask {
+                    seg: seg.clone(),
+                    resolved,
+                });
             }
-        }
-        if !unmapped.is_empty() {
-            return Err(CoreError::UnmappedSpeakers(unmapped.join(", ")));
-        }
-
-        for seg in &parsed.segments {
-            if let Some(target_id) = only_segment_id {
-                if seg.id != target_id {
+        } else {
+            for seg in &parsed.segments {
+                let Some(resolved) = resolve_segment_voice(&config, &voices_by_id, seg) else {
+                    if skipped_set.insert(seg.speaker.clone()) {
+                        skipped_unmapped_speakers.push(seg.speaker.clone());
+                    }
                     continue;
+                };
+                let selected_take = manifest
+                    .segments
+                    .iter()
+                    .find(|e| e.id == seg.id)
+                    .and_then(|e| e.selected_take());
+                let sync_state =
+                    evaluate_segment_sync_state(project_dir, seg, Some(&resolved), selected_take);
+                if force_retake || sync_state != SegmentSyncState::UpToDate {
+                    pending.push(PendingRenderTask {
+                        seg: seg.clone(),
+                        resolved,
+                    });
                 }
             }
+        }
 
-            let voice_id = config
-                .voice_id_for_speaker(seg.speaker.as_deref())
-                .ok_or_else(|| CoreError::UnmappedSpeakers(seg.speaker.clone().unwrap_or_default()))?;
+        let mut checkpoint_order: Vec<String> = Vec::new();
+        let mut checkpoint_speakers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut buckets: HashMap<(String, String), Vec<PendingRenderTask>> = HashMap::new();
+        for task in pending {
+            let ck = checkpoint_group_key(&task.resolved.voice.source, models);
+            if !checkpoint_speakers.contains_key(&ck) {
+                checkpoint_order.push(ck.clone());
+                checkpoint_speakers.insert(ck.clone(), Vec::new());
+            }
+            let speakers = checkpoint_speakers.get_mut(&ck).unwrap();
+            if !speakers.contains(&task.seg.speaker) {
+                speakers.push(task.seg.speaker.clone());
+            }
+            buckets
+                .entry((ck, task.seg.speaker.clone()))
+                .or_default()
+                .push(task);
+        }
 
-            let existing_idx = manifest.segments.iter().position(|e| e.id == seg.id);
-            if !force_retake {
-                if let Some(idx) = existing_idx {
-                    if let Some(take) = manifest.segments[idx].selected_take() {
-                        let voice_matches = match &take.source {
-                            TakeSource::Synthesized { voice_id: tv, .. } => tv == voice_id,
-                            TakeSource::RecordedOriginal { .. } => true,
-                        };
-                        if take.content_fingerprint == seg.content_fingerprint
-                            && voice_matches
-                            && project_dir.join(&take.audio_file).exists()
-                        {
-                            continue;
+        let mut pending_alignments: Vec<PendingAlignmentTask> = Vec::new();
+
+        for ck in checkpoint_order {
+            let speakers = checkpoint_speakers.remove(&ck).unwrap_or_default();
+            for sp in speakers {
+                let tasks = buckets.remove(&(ck.clone(), sp)).unwrap_or_default();
+                for task in tasks {
+                    let existing_idx = manifest.segments.iter().position(|e| e.id == task.seg.id);
+                    let next_take_num = existing_idx
+                        .map(|i| {
+                            manifest.segments[i]
+                                .takes
+                                .iter()
+                                .filter_map(|t| {
+                                    t.id.strip_prefix("take-").and_then(|n| n.parse::<usize>().ok())
+                                })
+                                .max()
+                                .unwrap_or(0)
+                                + 1
+                        })
+                        .unwrap_or(1);
+                    let take_id = format!("take-{:02}", next_take_num);
+
+                    let (take_record, stats) = self
+                        .synthesize_segment_tts_with_retry(
+                            project_dir,
+                            &task.seg,
+                            &task.resolved,
+                            &take_id,
+                            client,
+                            models,
+                        )
+                        .await?;
+
+                    let rel_align = format!("takes/{}/{}.align.json", task.seg.id, take_id);
+                    pending_alignments.push(PendingAlignmentTask {
+                        segment_id: task.seg.id.clone(),
+                        take_id: take_record.id.clone(),
+                        audio_path: project_dir.join(&take_record.audio_file),
+                        rel_align: rel_align.clone(),
+                        align_path: project_dir.join(&rel_align),
+                        resolved_tts_text: task.seg.resolved_tts_text.clone(),
+                        language: aligner_language_for_voice(task.resolved.voice.language.as_deref()),
+                        stats,
+                    });
+
+                    if let Some(idx) = existing_idx {
+                        manifest.segments[idx].content_fingerprint =
+                            task.resolved.synthesis_fingerprint.clone();
+                        manifest.segments[idx].selected_take_id = Some(take_record.id.clone());
+                        manifest.segments[idx].takes.push(take_record);
+                    } else {
+                        manifest.segments.push(SegmentManifestEntry {
+                            id: task.seg.id.clone(),
+                            content_fingerprint: task.resolved.synthesis_fingerprint.clone(),
+                            selected_take_id: Some(take_record.id.clone()),
+                            takes: vec![take_record],
+                        });
+                    }
+                    manifest.updated_at = Utc::now();
+                    self.project_store.save_manifest(&manifest, project_dir)?;
+                }
+            }
+        }
+
+        if let Some(ref aligner) = models.aligner {
+            if !pending_alignments.is_empty() {
+                let mut manifest_dirty = false;
+                for item in pending_alignments {
+                    let align_req = AlignRequest {
+                        model_id: aligner.id.clone(),
+                        audio_path: item.audio_path,
+                        text: item.resolved_tts_text.clone(),
+                        language: item.language,
+                    };
+                    if let Ok(words) = client.align(&align_req).await {
+                        if !words.is_empty() {
+                            let _ = atomic_write_json(&item.align_path, &words);
+                            let qc_warnings = QualityChecker::evaluate(
+                                &item.resolved_tts_text,
+                                item.stats.duration_ms,
+                                item.stats.peak,
+                                item.stats.head_silence_ms,
+                                item.stats.tail_silence_ms,
+                                &words,
+                            );
+                            if let Some(entry) = manifest
+                                .segments
+                                .iter_mut()
+                                .find(|e| e.id == item.segment_id)
+                            {
+                                if let Some(take) =
+                                    entry.takes.iter_mut().find(|t| t.id == item.take_id)
+                                {
+                                    take.align_file = Some(item.rel_align);
+                                    take.qc_warnings = qc_warnings;
+                                    manifest_dirty = true;
+                                }
+                            }
                         }
                     }
                 }
+                if manifest_dirty {
+                    manifest.updated_at = Utc::now();
+                    self.project_store.save_manifest(&manifest, project_dir)?;
+                }
             }
-
-            let voice = config
-                .private_voices
-                .iter()
-                .find(|v| v.id == voice_id)
-                .cloned()
-                .map(Ok)
-                .unwrap_or_else(|| self.voice_store.get(voice_id))?;
-
-            let next_take_num = existing_idx
-                .map(|i| {
-                    manifest.segments[i]
-                        .takes
-                        .iter()
-                        .filter_map(|t| t.id.strip_prefix("take-").and_then(|n| n.parse::<usize>().ok()))
-                        .max()
-                        .unwrap_or(0)
-                        + 1
-                })
-                .unwrap_or(1);
-            let take_id = format!("take-{:02}", next_take_num);
-
-            let take_record = self
-                .synthesize_segment_with_retry(
-                    project_dir,
-                    seg,
-                    &voice,
-                    &take_id,
-                    client,
-                    models,
-                )
-                .await?;
-
-            if let Some(idx) = existing_idx {
-                manifest.segments[idx].content_fingerprint = seg.content_fingerprint.clone();
-                manifest.segments[idx].selected_take_id = Some(take_record.id.clone());
-                manifest.segments[idx].takes.push(take_record);
-            } else {
-                manifest.segments.push(SegmentManifestEntry {
-                    id: seg.id.clone(),
-                    content_fingerprint: seg.content_fingerprint.clone(),
-                    selected_take_id: Some(take_record.id.clone()),
-                    takes: vec![take_record],
-                });
-            }
-            manifest.updated_at = Utc::now();
-            self.project_store.save_manifest(&manifest, project_dir)?;
         }
 
-        self.project_store.load_snapshot(project_dir, pronunciation)
+        let mut snapshot = self.project_store.load_snapshot(project_dir, pronunciation)?;
+        snapshot.skipped_unmapped_speakers = skipped_unmapped_speakers;
+        Ok(snapshot)
     }
 
     pub async fn synthesize_voice_audition<C: AudioInferenceClient>(
@@ -882,8 +1166,13 @@ impl ProjectOrchestrator {
         let voice = self.voice_store.get(voice_id)?;
         let analysis = PronunciationNormalizer::analyze(raw_text, pronunciation);
         let effective_speed = voice.default_speed;
-        let (voice_mode, family) =
-            self.build_voice_mode(&voice, None, models, effective_speed)?;
+        let effective_instruct = voice.source.effective_instruct(None);
+        let (voice_mode, family) = self.build_voice_mode(
+            &voice,
+            effective_instruct.as_deref(),
+            models,
+            effective_speed,
+        )?;
         let seed: u32 = rand::rng().random_range(1..1_000_000);
 
         let audition_dir = self.paths.runtime_directory.join("auditions");
@@ -904,7 +1193,7 @@ impl ProjectOrchestrator {
         };
         let _metrics = client.synthesize(&req, &audio_path).await?;
         if family == "qwen3_tts"
-            && !matches!(voice.source, VoiceSource::Cloned { .. })
+            && !voice.source.is_cloned()
             && (effective_speed - 1.0).abs() > 0.01
         {
             AudioProcessor::time_stretch_pitch_preserving(
@@ -942,7 +1231,7 @@ impl ProjectOrchestrator {
         }
 
         let raw_script = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse(&raw_script, pronunciation);
+        let parsed = ScriptParser::parse(&raw_script, &config.default_speaker, pronunciation);
         let manifest = self.project_store.load_manifest(project_dir, &config.id)?;
         let map: BTreeMap<&str, &SegmentManifestEntry> = manifest
             .segments
@@ -1028,34 +1317,33 @@ impl ProjectOrchestrator {
         })
     }
 
-    async fn synthesize_segment_with_retry<C: AudioInferenceClient>(
+    async fn synthesize_segment_tts_with_retry<C: AudioInferenceClient>(
         &self,
         project_dir: &Path,
         seg: &ScriptSegment,
-        voice: &crate::domain::VoiceProfile,
+        resolved: &ResolvedSegmentVoice,
         take_id: &str,
         client: &C,
         models: &ResolvedModelSet,
-    ) -> CoreResult<TakeRecord> {
+    ) -> CoreResult<(TakeRecord, WavAnalysis)> {
         let rel_audio = format!("takes/{}/{}.wav", seg.id, take_id);
-        let rel_align = format!("takes/{}/{}.align.json", seg.id, take_id);
         let audio_path = project_dir.join(&rel_audio);
-        let align_path = project_dir.join(&rel_align);
-        let effective_speed = seg.directives.speed.unwrap_or(voice.default_speed);
+        let voice = &resolved.voice;
+        let effective_speed = resolved.effective_speed;
         let (voice_mode, family) = self.build_voice_mode(
             voice,
-            seg.directives.emotion.as_deref(),
+            resolved.effective_instruct.as_deref(),
             models,
             effective_speed,
         )?;
         let needs_post_stretch = family == "qwen3_tts"
-            && !matches!(voice.source, VoiceSource::Cloned { .. })
+            && !voice.source.is_cloned()
             && (effective_speed - 1.0).abs() > 0.01;
         let request_options = TakeOnePaths::load_settings(&self.paths.settings_file)
             .effective_family_params(&family)
             .request_options;
 
-        let mut last_record: Option<TakeRecord> = None;
+        let mut last_result: Option<(TakeRecord, WavAnalysis)> = None;
 
         for attempt in 0..3 {
             let seed: u32 = rand::rng().random_range(1..1_000_000);
@@ -1077,38 +1365,19 @@ impl ProjectOrchestrator {
                 )?;
             }
             let stats = AudioProcessor::analyze_wav(&audio_path)?;
-
-            let mut aligned_words = Vec::new();
-            let mut align_file = None;
-            if let Some(ref aligner) = models.aligner {
-                let align_req = AlignRequest {
-                    model_id: aligner.id.clone(),
-                    audio_path: audio_path.clone(),
-                    text: seg.resolved_tts_text.clone(),
-                    language: "Chinese".to_string(),
-                };
-                if let Ok(words) = client.align(&align_req).await {
-                    if !words.is_empty() {
-                        let _ = atomic_write_json(&align_path, &words);
-                        align_file = Some(rel_align.clone());
-                        aligned_words = words;
-                    }
-                }
-            }
-
             let qc_warnings = QualityChecker::evaluate(
                 &seg.resolved_tts_text,
                 stats.duration_ms,
                 stats.peak,
                 stats.head_silence_ms,
                 stats.tail_silence_ms,
-                &aligned_words,
+                &[],
             );
 
             let record = TakeRecord {
                 id: take_id.to_string(),
                 audio_file: rel_audio.clone(),
-                align_file,
+                align_file: None,
                 duration_ms: stats.duration_ms,
                 source: TakeSource::Synthesized {
                     model_id: voice_mode.model_id().to_string(),
@@ -1116,24 +1385,24 @@ impl ProjectOrchestrator {
                     seed,
                     metrics,
                 },
-                content_fingerprint: seg.content_fingerprint.clone(),
+                content_fingerprint: resolved.synthesis_fingerprint.clone(),
                 qc_warnings: qc_warnings.clone(),
                 created_at: Utc::now(),
             };
 
             if !QualityChecker::has_hard_fault(&qc_warnings) || attempt == 2 {
-                return Ok(record);
+                return Ok((record, stats));
             }
-            last_record = Some(record);
+            last_result = Some((record, stats));
         }
 
-        Ok(last_record.expect("at least one attempt ran"))
+        Ok(last_result.expect("at least one attempt ran"))
     }
 
     fn build_voice_mode(
         &self,
-        voice: &crate::domain::VoiceProfile,
-        emotion: Option<&str>,
+        voice: &VoiceProfile,
+        effective_instruct: Option<&str>,
         models: &ResolvedModelSet,
         effective_speed: f64,
     ) -> CoreResult<(TtsVoiceMode, String)> {
@@ -1163,22 +1432,16 @@ impl ProjectOrchestrator {
                     model.family,
                 ))
             }
-            VoiceSource::Preset {
-                voice_id,
-                default_instruct,
-            } => {
+            VoiceSource::Preset { voice_id, .. } => {
                 let model = models
                     .custom_voice_tts
                     .clone()
                     .ok_or_else(|| CoreError::Engine("未安装 Qwen3-TTS CustomVoice 预设模型".into()))?;
-                let instruct = emotion
-                    .map(String::from)
-                    .or_else(|| default_instruct.clone());
                 Ok((
                     TtsVoiceMode::CustomVoice {
                         model_id: model.id,
                         voice: *voice_id,
-                        instruct,
+                        instruct: effective_instruct.map(String::from),
                     },
                     model.family,
                 ))
@@ -1188,14 +1451,10 @@ impl ProjectOrchestrator {
                     .voice_design_tts
                     .clone()
                     .ok_or_else(|| CoreError::Engine("未安装 Qwen3-TTS VoiceDesign 设计模型".into()))?;
-                let merged = match emotion {
-                    Some(e) if !e.trim().is_empty() => format!("{}，{}", instruct, e.trim()),
-                    _ => instruct.clone(),
-                };
                 Ok((
                     TtsVoiceMode::VoiceDesign {
                         model_id: model.id,
-                        instruct: merged,
+                        instruct: effective_instruct.unwrap_or(instruct).to_string(),
                     },
                     model.family,
                 ))
@@ -1250,6 +1509,134 @@ impl ProjectOrchestrator {
     }
 }
 
+struct ResolvedSegmentVoice {
+    voice: VoiceProfile,
+    effective_speed: f64,
+    effective_instruct: Option<String>,
+    synthesis_fingerprint: String,
+}
+
+struct PendingRenderTask {
+    seg: ScriptSegment,
+    resolved: ResolvedSegmentVoice,
+}
+
+struct PendingAlignmentTask {
+    segment_id: String,
+    take_id: String,
+    audio_path: PathBuf,
+    rel_align: String,
+    align_path: PathBuf,
+    resolved_tts_text: String,
+    language: String,
+    stats: WavAnalysis,
+}
+
+fn resolve_segment_voice(
+    config: &ProjectConfig,
+    voices_by_id: &BTreeMap<String, VoiceProfile>,
+    seg: &ScriptSegment,
+) -> Option<ResolvedSegmentVoice> {
+    let cast = config.cast_for_speaker(&seg.speaker)?;
+    let voice = voices_by_id.get(&cast.voice_id)?.clone();
+    let effective_speed = seg
+        .directives
+        .speed
+        .or(cast.speed)
+        .unwrap_or(voice.default_speed);
+    let override_instruct = seg
+        .directives
+        .emotion
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cast.instruct
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let effective_instruct = voice.source.effective_instruct(override_instruct);
+    let synthesis_fingerprint = compute_synthesis_fingerprint(
+        &seg.resolved_tts_text,
+        &voice.id,
+        effective_speed,
+        effective_instruct.as_deref(),
+    );
+    Some(ResolvedSegmentVoice {
+        voice,
+        effective_speed,
+        effective_instruct,
+        synthesis_fingerprint,
+    })
+}
+
+fn evaluate_segment_sync_state(
+    project_dir: &Path,
+    seg: &ScriptSegment,
+    resolved: Option<&ResolvedSegmentVoice>,
+    selected_take: Option<&TakeRecord>,
+) -> SegmentSyncState {
+    let Some(resolved) = resolved else {
+        return SegmentSyncState::UnmappedSpeaker(seg.speaker.clone());
+    };
+    let Some(take) = selected_take else {
+        return SegmentSyncState::Missing;
+    };
+    let voice_matches = match &take.source {
+        TakeSource::Synthesized { voice_id, .. } => voice_id == &resolved.voice.id,
+        TakeSource::RecordedOriginal { .. } => true,
+    };
+    if take.content_fingerprint == resolved.synthesis_fingerprint
+        && voice_matches
+        && project_dir.join(&take.audio_file).exists()
+    {
+        SegmentSyncState::UpToDate
+    } else {
+        SegmentSyncState::Stale
+    }
+}
+
+fn checkpoint_group_key(source: &VoiceSource, models: &ResolvedModelSet) -> String {
+    match source {
+        VoiceSource::Cloned { .. } => models
+            .base_tts
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| "base_tts".to_string()),
+        VoiceSource::Preset { .. } => models
+            .custom_voice_tts
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| "custom_voice_tts".to_string()),
+        VoiceSource::Designed { .. } => models
+            .voice_design_tts
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| "voice_design_tts".to_string()),
+    }
+}
+
+pub fn aligner_language_for_voice(language: Option<&str>) -> String {
+    let raw = language.unwrap_or("").trim().to_ascii_lowercase();
+    let base = raw.split(['-', '_']).next().unwrap_or("");
+    match base {
+        "zh" | "chinese" | "cmn" => "Chinese",
+        "yue" | "cantonese" => "Cantonese",
+        "en" | "english" => "English",
+        "ja" | "jp" | "japanese" => "Japanese",
+        "ko" | "kr" | "korean" => "Korean",
+        "de" | "german" => "German",
+        "fr" | "french" => "French",
+        "ru" | "russian" => "Russian",
+        "pt" | "portuguese" => "Portuguese",
+        "es" | "spanish" => "Spanish",
+        "it" | "italian" => "Italian",
+        _ => "Chinese",
+    }
+    .to_string()
+}
+
 fn stable_color_index(name: &str) -> usize {
     let mut hash: u64 = 5381;
     for b in name.bytes() {
@@ -1272,7 +1659,22 @@ mod tests {
         synth_calls: AtomicUsize,
         synth_texts: Mutex<Vec<String>>,
         synth_requests: Mutex<Vec<TtsRequest>>,
+        align_requests: Mutex<Vec<AlignRequest>>,
+        call_log: Mutex<Vec<String>>,
         silent_first_attempt: bool,
+    }
+
+    impl FakeInference {
+        fn new(silent_first_attempt: bool) -> Self {
+            Self {
+                synth_calls: AtomicUsize::new(0),
+                synth_texts: Mutex::new(Vec::new()),
+                synth_requests: Mutex::new(Vec::new()),
+                align_requests: Mutex::new(Vec::new()),
+                call_log: Mutex::new(Vec::new()),
+                silent_first_attempt,
+            }
+        }
     }
 
     impl AudioInferenceClient for FakeInference {
@@ -1285,6 +1687,11 @@ mod tests {
                 let call_idx = self.synth_calls.fetch_add(1, Ordering::SeqCst);
                 self.synth_texts.lock().unwrap().push(request.text.clone());
                 self.synth_requests.lock().unwrap().push(request.clone());
+                self.call_log.lock().unwrap().push(format!(
+                    "tts:{}:{}",
+                    request.voice_mode.model_id(),
+                    request.text
+                ));
 
                 let sr = 24_000u32;
                 let frames = sr as usize / 2;
@@ -1321,9 +1728,14 @@ mod tests {
 
         fn align<'a>(
             &'a self,
-            _request: &'a AlignRequest,
+            request: &'a AlignRequest,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CoreResult<Vec<AlignedWord>>> + Send + 'a>> {
             Box::pin(async move {
+                self.align_requests.lock().unwrap().push(request.clone());
+                self.call_log.lock().unwrap().push(format!(
+                    "align:{}:{}",
+                    request.language, request.text
+                ));
                 Ok(vec![
                     AlignedWord {
                         word: "实测".into(),
@@ -1384,13 +1796,7 @@ mod tests {
             aligner: Some(ResolvedModel::new("qwen3_align", "qwen3_forced_aligner")),
         };
 
-        // Attempt 1 returns dead silence -> orchestrator auto-retries with new seed!
-        let fake = FakeInference {
-            synth_calls: AtomicUsize::new(0),
-            synth_texts: Mutex::new(Vec::new()),
-            synth_requests: Mutex::new(Vec::new()),
-            silent_first_attempt: true,
-        };
+        let fake = FakeInference::new(true);
         let snap1 = orch
             .render_project(&proj_dir, &fake, &models, &pron, None, false)
             .await
@@ -1440,6 +1846,12 @@ mod tests {
         assert!(srt.contains("5.20"));
         assert!(srt.contains("30%"));
         assert!(!srt.contains("[5.20|"));
+
+        let words_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&exported.words_json_path).unwrap()).unwrap();
+        let first_word = &words_json.as_array().unwrap()[0];
+        assert_eq!(first_word["segmentId"], "seg-001");
+        assert_eq!(first_word["speaker"], "旁白");
 
         // Instant VoiceDesign audition + one-click freeze to Cloned voice
         let audition = orch
@@ -1505,12 +1917,7 @@ mod tests {
             asr: None,
             aligner: None,
         };
-        let fake = FakeInference {
-            synth_calls: AtomicUsize::new(0),
-            synth_texts: Mutex::new(Vec::new()),
-            synth_requests: Mutex::new(Vec::new()),
-            silent_first_attempt: false,
-        };
+        let fake = FakeInference::new(false);
 
         let snap = orch
             .render_project(
@@ -1559,12 +1966,433 @@ mod tests {
         assert!(ref1.to_string_lossy().contains("x125"));
         assert_eq!(ref1, ref2, "second 1.25x segment must hit stretched-ref cache");
 
-        // Stretched master duration should be ~800ms (1000ms / 1.25)
         let stretched_stats = AudioProcessor::analyze_wav(&ref1).unwrap();
         assert!(
             (stretched_stats.duration_ms as i64 - 800).abs() <= 60,
             "expected ~800ms stretched ref, got {}ms",
             stretched_stats.duration_ms
+        );
+    }
+
+    #[tokio::test]
+    async fn cast_crud_rename_preserves_takes_and_delete_enforces_guards() {
+        let dir = tempdir().unwrap();
+        let paths = TakeOnePaths::isolated(dir.path());
+        paths.ensure_directories().unwrap();
+
+        let voice_store = VoiceBankStore::new(paths.clone());
+        let serena = voice_store
+            .add_preset("serena".into(), "Serena".into(), CustomVoiceId::Serena, None)
+            .unwrap();
+        let ryan = voice_store
+            .add_preset("ryan".into(), "Ryan".into(), CustomVoiceId::Ryan, None)
+            .unwrap();
+
+        let project_store = ProjectStore::new(paths.clone());
+        let (cfg, proj_dir) = project_store
+            .create_project("角色管理测试", &serena.id, None, None)
+            .unwrap();
+        assert_eq!(cfg.default_speaker, "旁白");
+        assert_eq!(cfg.voice_id_for_speaker("旁白"), Some(serena.id.as_str()));
+
+        let orch = ProjectOrchestrator::new(paths.clone());
+        let pron = PronunciationConfig::default();
+
+        let snap = orch
+            .add_segment(&proj_dir, "嘉宾".into(), "大家好，我是嘉宾。".into(), &pron)
+            .unwrap();
+        assert_eq!(snap.unmapped_speakers, vec!["嘉宾".to_string()]);
+        assert_eq!(
+            snap.cards[1].sync_state,
+            SegmentSyncState::UnmappedSpeaker("嘉宾".into())
+        );
+
+        let snap = orch
+            .upsert_cast_assignment(
+                &proj_dir,
+                "嘉宾".into(),
+                ryan.id.clone(),
+                Some(1.12),
+                Some("热情".into()),
+                &pron,
+            )
+            .unwrap();
+        assert!(snap.unmapped_speakers.is_empty());
+        assert_eq!(snap.cards[1].effective_speed, Some(1.12));
+
+        let models = ResolvedModelSet {
+            base_tts: None,
+            custom_voice_tts: Some(ResolvedModel::new("qwen3_tts_custom", "qwen3_tts")),
+            voice_design_tts: None,
+            asr: None,
+            aligner: None,
+        };
+        let fake = FakeInference::new(false);
+        let rendered = orch
+            .render_project(&proj_dir, &fake, &models, &pron, None, false)
+            .await
+            .unwrap();
+        assert_eq!(rendered.ready_count, 2);
+
+        let renamed = orch
+            .rename_speaker(&proj_dir, "嘉宾".into(), "老王".into(), &pron)
+            .unwrap();
+        assert_eq!(renamed.cards[1].speaker, "老王");
+        assert_eq!(renamed.cards[1].sync_state, SegmentSyncState::UpToDate);
+        assert_eq!(renamed.ready_count, 2);
+        assert!(renamed.config.cast.contains_key("老王"));
+        assert!(!renamed.config.cast.contains_key("嘉宾"));
+        assert!(renamed.raw_script.contains("[@老王]"));
+
+        assert!(orch
+            .delete_speaker(&proj_dir, "旁白".into(), &pron)
+            .is_err());
+        assert!(orch
+            .delete_speaker(&proj_dir, "老王".into(), &pron)
+            .is_err());
+
+        let _ = orch
+            .upsert_cast_assignment(&proj_dir, "临时角色".into(), ryan.id.clone(), None, None, &pron)
+            .unwrap();
+        let after_delete = orch
+            .delete_speaker(&proj_dir, "临时角色".into(), &pron)
+            .unwrap();
+        assert!(!after_delete.config.cast.contains_key("临时角色"));
+    }
+
+    #[tokio::test]
+    async fn three_tier_override_priority_and_fingerprint_invalidation_rules() {
+        let dir = tempdir().unwrap();
+        let paths = TakeOnePaths::isolated(dir.path());
+        paths.ensure_directories().unwrap();
+
+        let sr = 24_000u32;
+        let samples: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.3 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let src_master = dir.path().join("clone_ref.wav");
+        AudioProcessor::write_mono_pcm16(&samples, sr, &src_master).unwrap();
+
+        let voice_store = VoiceBankStore::new(paths.clone());
+        let preset = voice_store
+            .add_preset(
+                "serena".into(),
+                "Serena".into(),
+                CustomVoiceId::Serena,
+                Some("温和".into()),
+            )
+            .unwrap();
+        let designed = voice_store
+            .add_designed("doc".into(), "纪录片".into(), "沉稳低沉".into())
+            .unwrap();
+        let cloned = voice_store
+            .add_cloned(
+                "host".into(),
+                "克隆主理人".into(),
+                &src_master,
+                "参考文本".into(),
+                None,
+            )
+            .unwrap();
+
+        let project_store = ProjectStore::new(paths.clone());
+        let (_, proj_dir) = project_store
+            .create_project(
+                "优先级测试",
+                &preset.id,
+                Some(
+                    "[@旁白] 第一句。[停顿 200ms]\n\n\
+                     [@设计] 第二句。[语速 1.20]\n\n\
+                     [@克隆] 第三句。[情绪 开心]",
+                ),
+                None,
+            )
+            .unwrap();
+
+        let orch = ProjectOrchestrator::new(paths.clone());
+        let pron = PronunciationConfig::default();
+        let _ = orch
+            .upsert_cast_assignment(
+                &proj_dir,
+                "旁白".into(),
+                preset.id.clone(),
+                Some(1.08),
+                Some("明快".into()),
+                &pron,
+            )
+            .unwrap();
+        let _ = orch
+            .upsert_cast_assignment(
+                &proj_dir,
+                "设计".into(),
+                designed.id.clone(),
+                Some(0.95),
+                Some("慷慨激昂".into()),
+                &pron,
+            )
+            .unwrap();
+        let _ = orch
+            .upsert_cast_assignment(
+                &proj_dir,
+                "克隆".into(),
+                cloned.id.clone(),
+                Some(1.05),
+                Some("情绪会被忽略".into()),
+                &pron,
+            )
+            .unwrap();
+
+        let models = ResolvedModelSet {
+            base_tts: Some(ResolvedModel::new("qwen3_tts_base", "qwen3_tts")),
+            custom_voice_tts: Some(ResolvedModel::new("qwen3_tts_custom", "qwen3_tts")),
+            voice_design_tts: Some(ResolvedModel::new("qwen3_tts_design", "qwen3_tts")),
+            asr: None,
+            aligner: None,
+        };
+        let fake = FakeInference::new(false);
+        let snap = orch
+            .render_project(&proj_dir, &fake, &models, &pron, None, false)
+            .await
+            .unwrap();
+        assert_eq!(snap.ready_count, 3);
+        assert_eq!(snap.cards[0].effective_speed, Some(1.08));
+        assert_eq!(snap.cards[1].effective_speed, Some(1.20));
+        assert_eq!(snap.cards[2].effective_speed, Some(1.05));
+        assert!(snap.cards[2].resolved_voice_is_cloned);
+
+        let reqs = fake.synth_requests.lock().unwrap().clone();
+        let preset_req = reqs
+            .iter()
+            .find(|r| matches!(r.voice_mode, TtsVoiceMode::CustomVoice { .. }))
+            .unwrap();
+        match &preset_req.voice_mode {
+            TtsVoiceMode::CustomVoice { instruct, .. } => {
+                assert_eq!(instruct.as_deref(), Some("明快"));
+            }
+            _ => unreachable!(),
+        }
+        let design_req = reqs
+            .iter()
+            .find(|r| matches!(r.voice_mode, TtsVoiceMode::VoiceDesign { .. }))
+            .unwrap();
+        match &design_req.voice_mode {
+            TtsVoiceMode::VoiceDesign { instruct, .. } => {
+                assert_eq!(instruct, "沉稳低沉，慷慨激昂");
+            }
+            _ => unreachable!(),
+        }
+
+        let after_pause = orch
+            .update_segment(
+                &proj_dir,
+                "seg-001",
+                "旁白".into(),
+                "第一句。".into(),
+                SegmentDirectives {
+                    pause_after_ms: Some(900),
+                    speed: None,
+                    emotion: None,
+                },
+                &pron,
+            )
+            .unwrap();
+        assert_eq!(after_pause.cards[0].sync_state, SegmentSyncState::UpToDate);
+
+        let after_clone_emotion = orch
+            .update_segment(
+                &proj_dir,
+                "seg-003",
+                "克隆".into(),
+                "第三句。".into(),
+                SegmentDirectives {
+                    pause_after_ms: None,
+                    speed: None,
+                    emotion: Some("愤怒".into()),
+                },
+                &pron,
+            )
+            .unwrap();
+        assert_eq!(
+            after_clone_emotion.cards[2].sync_state,
+            SegmentSyncState::UpToDate
+        );
+
+        let after_cast_speed = orch
+            .upsert_cast_assignment(
+                &proj_dir,
+                "旁白".into(),
+                preset.id.clone(),
+                Some(1.15),
+                Some("明快".into()),
+                &pron,
+            )
+            .unwrap();
+        assert_eq!(after_cast_speed.cards[0].sync_state, SegmentSyncState::Stale);
+    }
+
+    #[tokio::test]
+    async fn per_segment_unmapped_guard_skips_unmapped_in_full_render_and_syncs_summary() {
+        let dir = tempdir().unwrap();
+        let paths = TakeOnePaths::isolated(dir.path());
+        paths.ensure_directories().unwrap();
+
+        let voice_store = VoiceBankStore::new(paths.clone());
+        let serena = voice_store
+            .add_preset("serena".into(), "Serena".into(), CustomVoiceId::Serena, None)
+            .unwrap();
+
+        let project_store = ProjectStore::new(paths.clone());
+        let (_, proj_dir) = project_store
+            .create_project(
+                "拦截测试",
+                &serena.id,
+                Some("[@旁白] 已绑定台词。\n\n[@未知嘉宾] 未绑定台词。\n\n[@旁白] 第二句已绑定。"),
+                None,
+            )
+            .unwrap();
+
+        let orch = ProjectOrchestrator::new(paths.clone());
+        let pron = PronunciationConfig::default();
+        let models = ResolvedModelSet {
+            base_tts: None,
+            custom_voice_tts: Some(ResolvedModel::new("qwen3_tts_custom", "qwen3_tts")),
+            voice_design_tts: None,
+            asr: None,
+            aligner: None,
+        };
+        let fake = FakeInference::new(false);
+
+        let single_ok = orch
+            .render_project(&proj_dir, &fake, &models, &pron, Some("seg-001"), false)
+            .await
+            .unwrap();
+        assert_eq!(single_ok.ready_count, 1);
+        assert_eq!(single_ok.cards[0].sync_state, SegmentSyncState::UpToDate);
+        assert!(single_ok.skipped_unmapped_speakers.is_empty());
+
+        let single_err = orch
+            .render_project(&proj_dir, &fake, &models, &pron, Some("seg-002"), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(single_err, CoreError::UnmappedSpeakers(s) if s == "未知嘉宾"));
+
+        let full = orch
+            .render_project(&proj_dir, &fake, &models, &pron, None, false)
+            .await
+            .unwrap();
+        assert_eq!(full.ready_count, 2);
+        assert_eq!(full.pending_count, 1);
+        assert_eq!(full.skipped_unmapped_speakers, vec!["未知嘉宾".to_string()]);
+        assert_eq!(fake.synth_calls.load(Ordering::SeqCst), 2);
+
+        let summaries = project_store.list_projects(&pron).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].ready_count, full.ready_count);
+        assert_eq!(summaries[0].total_count, 3);
+    }
+
+    #[tokio::test]
+    async fn two_phase_render_groups_by_checkpoint_and_speaker_then_aligns_with_voice_language() {
+        let dir = tempdir().unwrap();
+        let paths = TakeOnePaths::isolated(dir.path());
+        paths.ensure_directories().unwrap();
+
+        let sr = 24_000u32;
+        let samples: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.3 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let src_master = dir.path().join("en_ref.wav");
+        AudioProcessor::write_mono_pcm16(&samples, sr, &src_master).unwrap();
+
+        let voice_store = VoiceBankStore::new(paths.clone());
+        let mut voices = Vec::new();
+        let zh_preset = voice_store
+            .add_preset("serena".into(), "Serena".into(), CustomVoiceId::Serena, None)
+            .unwrap();
+        let mut en_cloned = voice_store
+            .add_cloned(
+                "en-clone".into(),
+                "English Host".into(),
+                &src_master,
+                "Hello world.".into(),
+                None,
+            )
+            .unwrap();
+        en_cloned.language = Some("en".to_string());
+        let mut ja_design = voice_store
+            .add_designed("ja-design".into(), "Japanese Narrator".into(), "Calm Japanese".into())
+            .unwrap();
+        ja_design.language = Some("ja".to_string());
+        voices.push(zh_preset.clone());
+        voices.push(en_cloned.clone());
+        voices.push(ja_design.clone());
+        atomic_write_json(&paths.voices_directory.join("voices.json"), &voices).unwrap();
+
+        let project_store = ProjectStore::new(paths.clone());
+        let (_, proj_dir) = project_store
+            .create_project(
+                "两阶段分组测试",
+                &zh_preset.id,
+                Some(
+                    "[@旁白] 中文一\n\n\
+                     [@英文] 英文一\n\n\
+                     [@日文] 日文一\n\n\
+                     [@旁白] 中文二\n\n\
+                     [@英文] 英文二",
+                ),
+                None,
+            )
+            .unwrap();
+
+        let orch = ProjectOrchestrator::new(paths.clone());
+        let pron = PronunciationConfig::default();
+        let _ = orch
+            .upsert_cast_assignment(&proj_dir, "英文".into(), en_cloned.id.clone(), None, None, &pron)
+            .unwrap();
+        let _ = orch
+            .upsert_cast_assignment(&proj_dir, "日文".into(), ja_design.id.clone(), None, None, &pron)
+            .unwrap();
+
+        let models = ResolvedModelSet {
+            base_tts: Some(ResolvedModel::new("qwen3_tts_base", "qwen3_tts")),
+            custom_voice_tts: Some(ResolvedModel::new("qwen3_tts_custom", "qwen3_tts")),
+            voice_design_tts: Some(ResolvedModel::new("qwen3_tts_design", "qwen3_tts")),
+            asr: None,
+            aligner: Some(ResolvedModel::new("qwen3_align", "qwen3_forced_aligner")),
+        };
+        let fake = FakeInference::new(false);
+        let snap = orch
+            .render_project(&proj_dir, &fake, &models, &pron, None, false)
+            .await
+            .unwrap();
+        assert_eq!(snap.ready_count, 5);
+
+        let log = fake.call_log.lock().unwrap().clone();
+        assert_eq!(log.len(), 10);
+        let first_align_idx = log.iter().position(|e| e.starts_with("align:")).unwrap();
+        assert_eq!(first_align_idx, 5, "all TTS calls must complete before any align call");
+        assert!(log[..5].iter().all(|e| e.starts_with("tts:")));
+        assert!(log[5..].iter().all(|e| e.starts_with("align:")));
+
+        assert_eq!(
+            &log[..5],
+            &[
+                "tts:qwen3_tts_custom:中文一".to_string(),
+                "tts:qwen3_tts_custom:中文二".to_string(),
+                "tts:qwen3_tts_base:英文一".to_string(),
+                "tts:qwen3_tts_base:英文二".to_string(),
+                "tts:qwen3_tts_design:日文一".to_string(),
+            ]
+        );
+        assert_eq!(
+            &log[5..],
+            &[
+                "align:Chinese:中文一".to_string(),
+                "align:Chinese:中文二".to_string(),
+                "align:English:英文一".to_string(),
+                "align:English:英文二".to_string(),
+                "align:Japanese:日文一".to_string(),
+            ]
         );
     }
 }

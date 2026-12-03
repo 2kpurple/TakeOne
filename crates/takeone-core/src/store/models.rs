@@ -1115,6 +1115,14 @@ mod tests {
         assert!(core_names.contains(&"repetition_penalty"));
         assert!(core_names.contains(&"mem_saver"));
 
+        let cache_slots = qwen_tts
+            .options
+            .iter()
+            .find(|o| o.name == "voice_prompt_cache_slots")
+            .unwrap();
+        assert_eq!(cache_slots.default_value, Some(serde_json::json!(8)));
+        assert_eq!(cache_slots.recommended_value, Some(serde_json::json!(8)));
+
         // Internal protocol fields must never leak into user-configurable options
         for forbidden in ["voice_id", "reference_text", "instruct", "seed", "x_vector_only_mode"] {
             assert!(
