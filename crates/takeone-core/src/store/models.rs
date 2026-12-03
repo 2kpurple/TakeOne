@@ -1,13 +1,64 @@
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::domain::{CoreError, CoreResult, ModelDownloadMirror, Qwen3TtsVariant};
+use crate::domain::{
+    CoreError, CoreResult, ModelDownloadMirror, ModelFamilyParams, Qwen3TtsVariant,
+};
 use crate::engine::ConfiguredServerModel;
 use crate::store::paths::TakeOnePaths;
+
+/// Active model families surfaced in TakeOne's model manager.
+/// Adding a new TTS family here automatically enables its family card, package list,
+/// and spec-driven parameter panel.
+pub const ENABLED_MODEL_FAMILIES: &[&str] = &[
+    "qwen3_tts",
+    "qwen3_asr",
+    "qwen3_forced_aligner",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOptionSpec {
+    pub name: String,
+    pub scope: String,      // "request" | "session"
+    pub value_type: String, // "float" | "int" | "bool" | "enum" | "string"
+    pub description: String,
+    pub default_value: Option<serde_json::Value>,
+    pub recommended_value: Option<serde_json::Value>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    pub is_core: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelParamPreset {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub request_options: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFamilySpec {
+    pub family: String,
+    pub display_name: String,
+    pub subtitle: String,
+    pub category: String, // "tts" | "asr" | "speech_analysis" | "vad"
+    pub supports_param_panel: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<ModelParamPreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ModelOptionSpec>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,14 +89,30 @@ pub struct ModelInventoryEntry {
     pub server_mode: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedModel {
+    pub id: String,
+    pub family: String,
+}
+
+impl ResolvedModel {
+    pub fn new(id: impl Into<String>, family: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            family: family.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedModelSet {
-    pub base_tts: Option<String>,
-    pub custom_voice_tts: Option<String>,
-    pub voice_design_tts: Option<String>,
-    pub asr: Option<String>,
-    pub aligner: Option<String>,
+    pub base_tts: Option<ResolvedModel>,
+    pub custom_voice_tts: Option<ResolvedModel>,
+    pub voice_design_tts: Option<ResolvedModel>,
+    pub asr: Option<ResolvedModel>,
+    pub aligner: Option<ResolvedModel>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,10 +148,7 @@ impl ModelStore {
                     .or_else(|| val["id"].as_str())
                     .unwrap_or("")
                     .to_string();
-                if !matches!(
-                    family.as_str(),
-                    "qwen3_tts" | "qwen3_asr" | "qwen3_forced_aligner"
-                ) {
+                if !ENABLED_MODEL_FAMILIES.contains(&family.as_str()) {
                     continue;
                 }
 
@@ -232,6 +296,282 @@ impl ModelStore {
         entries
     }
 
+    /// Scans `model_specs/*.json` and returns ordered family cards with spec-driven tunable options.
+    /// Only TTS families (`category == "tts"`) expose the interactive parameter panel.
+    pub fn scan_family_specs(&self) -> Vec<ModelFamilySpec> {
+        let specs_dir = self.paths.engine_directory.join("model_specs");
+        let mut by_family: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+
+        if let Ok(read_dir) = fs::read_dir(&specs_dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                let family = val["family"]
+                    .as_str()
+                    .or_else(|| val["id"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if ENABLED_MODEL_FAMILIES.contains(&family.as_str()) {
+                    by_family.insert(family, val);
+                }
+            }
+        }
+
+        let mut families = Vec::new();
+        for &fam in ENABLED_MODEL_FAMILIES {
+            let spec_val = by_family.get(fam);
+            let (default_title, default_subtitle, default_category) = Self::family_metadata_fallback(fam);
+            let display_name = spec_val
+                .and_then(|v| v["display_name"].as_str())
+                .unwrap_or(default_title)
+                .to_string();
+            let category = spec_val
+                .and_then(|v| v["category"].as_str())
+                .unwrap_or(default_category)
+                .to_string();
+            let subtitle = if !default_subtitle.is_empty() {
+                default_subtitle.to_string()
+            } else {
+                spec_val
+                    .and_then(|v| v["description"].as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+
+            let options = if category == "tts" {
+                spec_val
+                    .map(|v| Self::parse_tts_options(fam, v))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let presets = if category == "tts" {
+                Self::presets_for_family(fam)
+            } else {
+                Vec::new()
+            };
+            let supports_param_panel = category == "tts" && !options.is_empty();
+
+            families.push(ModelFamilySpec {
+                family: fam.to_string(),
+                display_name,
+                subtitle,
+                category,
+                supports_param_panel,
+                presets,
+                options,
+            });
+        }
+
+        families.push(ModelFamilySpec {
+            family: "silero_vad".to_string(),
+            display_name: "Silero VAD".to_string(),
+            subtitle: "内置 16kHz 语音端点检测，自动切分导入录音段落".to_string(),
+            category: "vad".to_string(),
+            supports_param_panel: false,
+            presets: Vec::new(),
+            options: Vec::new(),
+        });
+
+        families
+    }
+
+    fn family_metadata_fallback(family: &str) -> (&'static str, &'static str, &'static str) {
+        match family {
+            "qwen3_tts" => (
+                "Qwen3-TTS",
+                "本地语音合成模型（Base 克隆 / CustomVoice 预设 / VoiceDesign 设计）",
+                "tts",
+            ),
+            "qwen3_asr" => (
+                "Qwen3-ASR",
+                "离线语音识别，用于音视频导入转写与克隆参考文本提取",
+                "asr",
+            ),
+            "qwen3_forced_aligner" => (
+                "Qwen3-ForcedAligner",
+                "词级强制对齐，驱动字幕毫秒级时间戳与漏字质检",
+                "speech_analysis",
+            ),
+            _ => ("TTS Model", "", "tts"),
+        }
+    }
+
+    fn presets_for_family(family: &str) -> Vec<ModelParamPreset> {
+        if family != "qwen3_tts" {
+            return Vec::new();
+        }
+        let mk = |t: f64, p: f64, k: i64, r: f64| {
+            let mut m = BTreeMap::new();
+            m.insert("temperature".into(), serde_json::json!(t));
+            m.insert("top_p".into(), serde_json::json!(p));
+            m.insert("top_k".into(), serde_json::json!(k));
+            m.insert("repetition_penalty".into(), serde_json::json!(r));
+            m
+        };
+        vec![
+            ModelParamPreset {
+                id: "stable_clone".into(),
+                label: "稳态克隆（推荐）".into(),
+                description: "最贴近母带音色，显著抑制跑偏与漂移".into(),
+                request_options: mk(0.85, 0.8, 20, 1.05),
+            },
+            ModelParamPreset {
+                id: "expressive".into(),
+                label: "自然表现力".into(),
+                description: "语调起伏更活跃，适合轻松口播与对话".into(),
+                request_options: mk(0.9, 0.9, 40, 1.05),
+            },
+            ModelParamPreset {
+                id: "strict_lock".into(),
+                label: "极稳锁音".into(),
+                description: "极低方差与高一致性，适合短句与解说".into(),
+                request_options: mk(0.75, 0.75, 15, 1.08),
+            },
+        ]
+    }
+
+    fn parse_tts_options(family: &str, spec: &serde_json::Value) -> Vec<ModelOptionSpec> {
+        const IGNORED_REQUEST_OPTIONS: &[&str] = &[
+            "voice_id",
+            "speaker",
+            "reference_text",
+            "instruct",
+            "instructions",
+            "seed",
+            "language",
+            "speed",
+            "x_vector_only_mode",
+            "stream_chunk_policy",
+            "stream_frames_per_event",
+            "voice_ref",
+            "reference_audio",
+        ];
+        const CORE_REQUEST_OPTIONS: &[&str] = &[
+            "temperature",
+            "top_p",
+            "top_k",
+            "repetition_penalty",
+            "cfg_scale",
+            "guidance_scale",
+            "nfe_steps",
+        ];
+        const IGNORED_SESSION_OPTIONS: &[&str] = &[
+            "lora",
+            "lora_scale",
+            "exec_plan",
+            "stream_decoder",
+            "talker_kv_cache_alignment",
+            "packed_projections",
+            "kv_cache_write",
+            "kv_cache_type",
+            "weight_type",
+        ];
+        const CORE_SESSION_OPTIONS: &[&str] = &["mem_saver"];
+
+        let recommended = ModelFamilyParams::recommended_defaults(family);
+        let mut out = Vec::new();
+
+        for (scope, arr_opt) in [
+            ("request", spec["options"]["request"].as_array()),
+            ("session", spec["options"]["session"].as_array()),
+        ] {
+            let Some(arr) = arr_opt else { continue };
+            for item in arr {
+                let Some(name) = item["name"].as_str() else {
+                    continue;
+                };
+                let Some(vtype) = item["type"].as_str() else {
+                    continue;
+                };
+                if !matches!(vtype, "float" | "int" | "bool" | "enum" | "string") {
+                    continue;
+                }
+                if scope == "request" && IGNORED_REQUEST_OPTIONS.contains(&name) {
+                    continue;
+                }
+                if scope == "session"
+                    && (IGNORED_SESSION_OPTIONS.contains(&name)
+                        || name.ends_with("_arena_mb")
+                        || name.ends_with("_context_mb")
+                        || name.ends_with("_weight_type")
+                        || name.ends_with("_path"))
+                {
+                    continue;
+                }
+                let values: Vec<String> = item["values"]
+                    .as_array()
+                    .map(|vs| {
+                        vs.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if vtype == "enum" && values.is_empty() {
+                    // Skip symbolic preset enums without concrete choice lists
+                    continue;
+                }
+
+                let default_value = item.get("default").cloned().filter(|v| !v.is_null());
+                let recommended_value = if scope == "request" {
+                    recommended
+                        .request_options
+                        .get(name)
+                        .cloned()
+                        .or_else(|| default_value.clone())
+                } else {
+                    recommended
+                        .session_options
+                        .get(name)
+                        .cloned()
+                        .or_else(|| default_value.clone())
+                };
+                let is_core = if scope == "request" {
+                    CORE_REQUEST_OPTIONS.contains(&name)
+                } else {
+                    CORE_SESSION_OPTIONS.contains(&name)
+                };
+
+                out.push(ModelOptionSpec {
+                    name: name.to_string(),
+                    scope: scope.to_string(),
+                    value_type: vtype.to_string(),
+                    description: item["description"].as_str().unwrap_or("").to_string(),
+                    default_value,
+                    recommended_value,
+                    min: item["min"].as_f64(),
+                    max: item["max"].as_f64(),
+                    values,
+                    is_core,
+                });
+            }
+        }
+
+        // Order core options in a predictable ergonomic order
+        let core_rank = |opt: &ModelOptionSpec| -> usize {
+            match opt.name.as_str() {
+                "temperature" => 1,
+                "top_p" => 2,
+                "top_k" => 3,
+                "repetition_penalty" => 4,
+                "mem_saver" => 5,
+                _ if opt.is_core => 10,
+                _ if opt.scope == "request" => 20,
+                _ => 30,
+            }
+        };
+        out.sort_by_key(core_rank);
+        out
+    }
+
     pub fn configured_server_models(&self) -> Vec<ConfiguredServerModel> {
         self.scan_inventory()
             .into_iter()
@@ -253,7 +593,7 @@ impl ModelStore {
 
     pub fn resolve_installed_models(&self) -> ResolvedModelSet {
         let inventory = self.scan_inventory();
-        let pick = |family: &str, variant: Option<Qwen3TtsVariant>| -> Option<String> {
+        let pick = |family: &str, variant: Option<Qwen3TtsVariant>| -> Option<ResolvedModel> {
             let matching: Vec<&ModelInventoryEntry> = inventory
                 .iter()
                 .filter(|e| e.is_installed && e.family == family && e.qwen3_variant == variant)
@@ -262,7 +602,7 @@ impl ModelStore {
                 .iter()
                 .find(|e| e.is_default)
                 .or_else(|| matching.first())
-                .map(|e| e.package_id.clone())
+                .map(|e| ResolvedModel::new(e.package_id.clone(), e.family.clone()))
         };
 
         ResolvedModelSet {
@@ -456,6 +796,68 @@ impl ModelStore {
         }
 
         primary_dest.ok_or_else(|| CoreError::Network("模型文件列表为空".into()))
+    }
+
+    /// Safely deletes locally installed weights for a non-builtin model package inside `models_directory`.
+    pub fn delete_model(&self, entry: &ModelInventoryEntry) -> CoreResult<()> {
+        if entry.family == "silero_vad" {
+            return Err(CoreError::Validation {
+                field: "family".into(),
+                detail: "内置 Silero VAD 不支持删除".into(),
+            });
+        }
+        let root = self
+            .paths
+            .models_directory
+            .canonicalize()
+            .unwrap_or_else(|_| self.paths.models_directory.clone());
+
+        let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+        for rel in &entry.files {
+            let dest = self.destination_path_for_file(
+                &entry.family,
+                &entry.package_id,
+                rel,
+                entry.target_directory.as_deref(),
+                entry.strip_prefix.as_deref(),
+            );
+            if dest.exists() {
+                if let Some(parent) = dest.parent() {
+                    candidate_dirs.push(parent.to_path_buf());
+                }
+                let _ = fs::remove_file(&dest);
+            }
+            let part = PathBuf::from(format!("{}.part", dest.display()));
+            if part.exists() {
+                let _ = fs::remove_file(&part);
+            }
+        }
+
+        // Remove empty parent subdirectories strictly inside models_directory
+        for dir in candidate_dirs {
+            if let Ok(canon) = dir.canonicalize() {
+                if canon != root && canon.starts_with(&root) {
+                    let is_empty = fs::read_dir(&canon)
+                        .map(|mut rd| rd.next().is_none())
+                        .unwrap_or(false);
+                    if is_empty {
+                        let _ = fs::remove_dir(&canon);
+                    }
+                }
+            }
+        }
+
+        // Fallback legacy layout `<models>/<family>/<package_id>`
+        let legacy_dir = self
+            .paths
+            .models_directory
+            .join(&entry.family)
+            .join(&entry.package_id);
+        if legacy_dir.exists() {
+            let _ = fs::remove_dir_all(&legacy_dir);
+        }
+
+        Ok(())
     }
 
     fn inspect_package_installation(
@@ -664,6 +1066,68 @@ mod tests {
             .find(|m| m.id == "qwen3_tts_1_7b_voicedesign_q8_0")
             .unwrap();
         assert_eq!(cfg_vd.task, "vdes");
+
+        // Deleting a model removes its GGUF weight and empty parent folder safely
+        let inv_before = store.scan_inventory();
+        let vd_entry = inv_before
+            .iter()
+            .find(|e| e.package_id == "qwen3_tts_1_7b_voicedesign_q8_0")
+            .unwrap();
+        assert!(vd_entry.is_installed);
+        store.delete_model(vd_entry).unwrap();
+        assert!(!gguf_vd.exists());
+        assert!(gguf_base.exists());
+        let inv_after = store.scan_inventory();
+        assert!(!inv_after
+            .iter()
+            .find(|e| e.package_id == "qwen3_tts_1_7b_voicedesign_q8_0")
+            .unwrap()
+            .is_installed);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scans_real_family_specs_with_tts_core_and_advanced_options() {
+        let engine_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.engine/macos-arm64");
+        if !engine_dir.join("model_specs/qwen3_tts.json").exists() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("takeone-specs-{}", uuid::Uuid::new_v4()));
+        let mut paths = TakeOnePaths::isolated(&root);
+        paths.engine_directory = engine_dir;
+
+        let store = ModelStore::new(paths);
+        let families = store.scan_family_specs();
+        let qwen_tts = families.iter().find(|f| f.family == "qwen3_tts").unwrap();
+        assert!(qwen_tts.supports_param_panel);
+        assert_eq!(qwen_tts.presets.len(), 3);
+
+        let core_names: Vec<&str> = qwen_tts
+            .options
+            .iter()
+            .filter(|o| o.is_core)
+            .map(|o| o.name.as_str())
+            .collect();
+        assert!(core_names.contains(&"temperature"));
+        assert!(core_names.contains(&"top_p"));
+        assert!(core_names.contains(&"top_k"));
+        assert!(core_names.contains(&"repetition_penalty"));
+        assert!(core_names.contains(&"mem_saver"));
+
+        // Internal protocol fields must never leak into user-configurable options
+        for forbidden in ["voice_id", "reference_text", "instruct", "seed", "x_vector_only_mode"] {
+            assert!(
+                !qwen_tts.options.iter().any(|o| o.name == forbidden),
+                "internal option {} leaked into UI spec",
+                forbidden
+            );
+        }
+
+        // Non-TTS families remain system-managed
+        let asr = families.iter().find(|f| f.family == "qwen3_asr").unwrap();
+        assert!(!asr.supports_param_panel);
+        assert!(asr.options.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

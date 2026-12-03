@@ -59,6 +59,7 @@ interface WorkbenchProps {
   onDeleteSegment: (segmentId: string) => Promise<void>;
   onAssignSpeaker: (speaker: string | null, voiceId: string) => Promise<void>;
   onSelectTake: (segmentId: string, takeId: string) => Promise<void>;
+  onDeleteTake: (segmentId: string, takeId: string) => Promise<void>;
   onApplyInlineOverride: (segmentId: string, span: PronunciationSpan, newSpoken: string) => Promise<void>;
   onRemoveInlineOverride: (segmentId: string, span: PronunciationSpan) => Promise<void>;
   onAddGlobalPronunciation: (term: string, spoken: string) => Promise<void>;
@@ -179,6 +180,7 @@ export function Workbench({
   onDeleteSegment,
   onAssignSpeaker,
   onSelectTake,
+  onDeleteTake,
   onApplyInlineOverride,
   onRemoveInlineOverride,
   onAddGlobalPronunciation,
@@ -303,6 +305,8 @@ export function Workbench({
         } else {
           stopPlaybackTimers();
           setIsPlaying(false);
+          setActivePlaySegId(null);
+          setActiveTimeMs(0);
         }
       };
 
@@ -767,8 +771,8 @@ export function Workbench({
                         {group.cards.map((card) => {
                           const isSelected = selectedCard?.id === card.id;
                           const isActivelyPlaying = activePlaySegId === card.id && isPlaying;
-                          const isHighlightedCard = activePlaySegId === card.id;
-                          const isElevated = isSelected || isHighlightedCard;
+                          const isHighlightedCard = activePlaySegId === card.id && isSelected;
+                          const isElevated = isSelected;
                           const take = selectedTakeOf(card);
                           const speakerColor = SPEAKER_COLORS[card.speakerColorIndex % SPEAKER_COLORS.length];
                           const isCardRendering = isRendering && (renderingSegId === null || renderingSegId === card.id);
@@ -784,9 +788,15 @@ export function Workbench({
                                 rowRefs.current[card.id] = el;
                               }}
                               className={`segment-row ${isElevated ? "elevated" : ""} ${
-                                isHighlightedCard ? "playing-active" : ""
+                                isActivelyPlaying ? "playing-active" : ""
                               }`}
-                              onClick={() => setSelectedSegId(card.id)}
+                              onClick={() => {
+                                setSelectedSegId(card.id);
+                                if (!isPlaying && activePlaySegId !== card.id) {
+                                  setActivePlaySegId(null);
+                                  setActiveTimeMs(0);
+                                }
+                              }}
                               data-testid={`segment-row-${card.id}`}
                             >
                               <div className="segment-play-bar" />
@@ -837,26 +847,6 @@ export function Workbench({
                                   )}
 
                                   <div className="segment-meta-right">
-                                    {card.takes.length > 1 &&
-                                      card.takes.slice(-2).map((tk, idx) => {
-                                        const label = idx === 0 ? "A" : "B";
-                                        const activeTake = tk.id === card.selectedTakeId;
-                                        return (
-                                          <button
-                                            key={tk.id}
-                                            className={`ab-pill ${activeTake ? "active" : ""}`}
-                                            title={`切换到 ${tk.id} ([ / ])`}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              void onSelectTake(card.id, tk.id);
-                                            }}
-                                            data-testid={`quick-take-${card.id}-${label}`}
-                                          >
-                                            {label}
-                                          </button>
-                                        );
-                                      })}
-
                                     <button
                                       className="icon-mini-btn"
                                       title="编辑本段台词"
@@ -913,7 +903,7 @@ export function Workbench({
                                   renderCardText(card)
                                 )}
 
-                                {take && isElevated && (
+                                {take ? (
                                   <div className="inline-audio-strip">
                                     <button
                                       className={`circle-play-btn ${isActivelyPlaying ? "active" : ""}`}
@@ -961,12 +951,11 @@ export function Workbench({
                                     <span className="duration-mono">{(take.durationMs / 1000).toFixed(1)}s</span>
                                     <span className="take-chip">{take.id}</span>
                                   </div>
-                                )}
-
-                                {!take && isElevated && (
-                                  <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 2 }}>
+                                ) : (
+                                  <div className="inline-audio-strip">
                                     <button
                                       className="btn-secondary"
+                                      style={{ height: 24, padding: "0 9px", fontSize: 11.5 }}
                                       disabled={isCardRendering}
                                       onClick={(e) => {
                                         e.stopPropagation();
@@ -974,7 +963,7 @@ export function Workbench({
                                       }}
                                       data-testid={`seg-render-single-${card.id}`}
                                     >
-                                      <Sparkles size={12} />
+                                      <Sparkles size={11.5} />
                                       <span>{isCardRendering ? "正在合成..." : "合成此句"}</span>
                                     </button>
                                   </div>
@@ -1240,23 +1229,47 @@ export function Workbench({
                         ? "导入原声"
                         : `Seed ${tk.source.synthesized.seed} · RTF ${tk.source.synthesized.metrics.rtf.toFixed(2)}`;
                     return (
-                      <button
+                      <div
                         key={tk.id}
                         className={`take-row ${active ? "selected" : ""}`}
-                        onClick={() => void onSelectTake(selectedCard.id, tk.id)}
                         data-testid={`inspector-take-${tk.id}`}
                       >
-                        <div style={{ flex: 1, textAlign: "left", minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600 }}>
-                            <span style={{ fontFamily: "var(--font-mono)" }}>{tk.id}</span>
-                            {tk.qcWarnings.length > 0 && (
-                              <AlertTriangle size={11} style={{ color: "var(--status-amber)" }} />
-                            )}
+                        <button
+                          type="button"
+                          className="take-row-main"
+                          onClick={() => void onSelectTake(selectedCard.id, tk.id)}
+                        >
+                          <div style={{ flex: 1, textAlign: "left", minWidth: 0 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600 }}>
+                              <span style={{ fontFamily: "var(--font-mono)" }}>{tk.id}</span>
+                              {tk.qcWarnings.length > 0 && (
+                                <AlertTriangle size={11} style={{ color: "var(--status-amber)" }} />
+                              )}
+                            </div>
+                            <div style={{ fontSize: 10.5, color: "var(--text-secondary)", marginTop: 2 }}>{metaText}</div>
                           </div>
-                          <div style={{ fontSize: 10.5, color: "var(--text-secondary)", marginTop: 2 }}>{metaText}</div>
-                        </div>
-                        <span className="duration-mono">{(tk.durationMs / 1000).toFixed(1)}s</span>
-                      </button>
+                          <span className="duration-mono">{(tk.durationMs / 1000).toFixed(1)}s</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="take-delete-btn"
+                          title={`删除版本 ${tk.id}`}
+                          aria-label={`删除版本 ${tk.id}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (activePlaySegId === selectedCard.id && active) {
+                              stopPlaybackTimers();
+                              setIsPlaying(false);
+                              setActivePlaySegId(null);
+                              setActiveTimeMs(0);
+                            }
+                            void onDeleteTake(selectedCard.id, tk.id);
+                          }}
+                          data-testid={`inspector-take-delete-${tk.id}`}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
                     );
                   })}
                 </div>

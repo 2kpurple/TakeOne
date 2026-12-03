@@ -1,13 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AudioImportInspection,
   BootstrapPayload,
   CustomVoiceId,
   EngineStatus,
   ExportResult,
   MasteringConfig,
   ModelDownloadMirror,
+  ModelFamilyParams,
+  ModelFamilySpec,
   ModelInventoryEntry,
+  ModelParamsUpdateResult,
   PronunciationAnalysis,
   PronunciationAutoRules,
   PronunciationConfig,
@@ -48,6 +52,7 @@ export interface TakeOneBackend {
   deleteSegment(projectId: string, segmentId: string): Promise<WorkbenchSnapshot>;
   assignSpeaker(projectId: string, speaker: string | null, voiceId: string): Promise<WorkbenchSnapshot>;
   selectTake(projectId: string, segmentId: string, takeId: string): Promise<WorkbenchSnapshot>;
+  deleteTake(projectId: string, segmentId: string, takeId: string): Promise<WorkbenchSnapshot>;
   applyInlineOverride(
     projectId: string,
     segmentId: string,
@@ -80,7 +85,16 @@ export interface TakeOneBackend {
     displayName: string;
     sourceAudioPath: string;
     referenceText: string;
+    trimStartMs?: number | null;
+    trimEndMs?: number | null;
   }): Promise<VoiceProfile>;
+  inspectAudioFile(audioPath: string): Promise<AudioImportInspection>;
+  inspectVoiceReference(voiceId: string): Promise<AudioImportInspection>;
+  transcribeAudioFile(
+    audioPath: string,
+    trimStartMs?: number | null,
+    trimEndMs?: number | null,
+  ): Promise<string>;
   addDesignedVoice(params: {
     id: string;
     displayName: string;
@@ -105,7 +119,11 @@ export interface TakeOneBackend {
   refreshEngineStatus(): Promise<EngineStatus>;
   unloadAllModels(): Promise<void>;
   stopEngine(): Promise<EngineStatus>;
+  restartEngine(): Promise<EngineStatus>;
+  updateModelFamilyParams(family: string, params: ModelFamilyParams): Promise<ModelParamsUpdateResult>;
+  resetModelFamilyParams(family: string): Promise<ModelParamsUpdateResult>;
   downloadModel(family: string, packageId: string): Promise<ModelInventoryEntry[]>;
+  deleteModel(family: string, packageId: string): Promise<ModelInventoryEntry[]>;
   readAudioDataUrl(audioPath: string): Promise<string>;
   revealPath(path: string): Promise<void>;
   pickDirectory(title: string): Promise<string | null>;
@@ -157,6 +175,9 @@ class TauriBackend implements TakeOneBackend {
   selectTake(projectId: string, segmentId: string, takeId: string) {
     return invoke<WorkbenchSnapshot>("select_take", { projectId, segmentId, takeId });
   }
+  deleteTake(projectId: string, segmentId: string, takeId: string) {
+    return invoke<WorkbenchSnapshot>("delete_take", { projectId, segmentId, takeId });
+  }
   applyInlineOverride(
     projectId: string,
     segmentId: string,
@@ -200,8 +221,19 @@ class TauriBackend implements TakeOneBackend {
     displayName: string;
     sourceAudioPath: string;
     referenceText: string;
+    trimStartMs?: number | null;
+    trimEndMs?: number | null;
   }) {
     return invoke<VoiceProfile>("add_cloned_voice", params);
+  }
+  inspectAudioFile(audioPath: string) {
+    return invoke<AudioImportInspection>("inspect_audio_file", { audioPath });
+  }
+  inspectVoiceReference(voiceId: string) {
+    return invoke<AudioImportInspection>("inspect_voice_reference", { voiceId });
+  }
+  transcribeAudioFile(audioPath: string, trimStartMs?: number | null, trimEndMs?: number | null) {
+    return invoke<string>("transcribe_audio_file", { audioPath, trimStartMs, trimEndMs });
   }
   addDesignedVoice(params: { id: string; displayName: string; instruct: string }) {
     return invoke<VoiceProfile>("add_designed_voice", params);
@@ -251,8 +283,20 @@ class TauriBackend implements TakeOneBackend {
   stopEngine() {
     return invoke<EngineStatus>("stop_engine");
   }
+  restartEngine() {
+    return invoke<EngineStatus>("restart_engine");
+  }
+  updateModelFamilyParams(family: string, params: ModelFamilyParams) {
+    return invoke<ModelParamsUpdateResult>("update_model_family_params", { family, params });
+  }
+  resetModelFamilyParams(family: string) {
+    return invoke<ModelParamsUpdateResult>("reset_model_family_params", { family });
+  }
   downloadModel(family: string, packageId: string) {
     return invoke<ModelInventoryEntry[]>("download_model", { family, packageId });
+  }
+  deleteModel(family: string, packageId: string) {
+    return invoke<ModelInventoryEntry[]>("delete_model", { family, packageId });
   }
   readAudioDataUrl(audioPath: string) {
     return invoke<string>("read_audio_data_url", { audioPath });
@@ -268,7 +312,7 @@ class TauriBackend implements TakeOneBackend {
     const selected = await open({
       multiple: false,
       title,
-      filters: [{ name: "Audio", extensions: ["wav", "m4a", "mp3", "flac", "aiff"] }],
+      filters: [{ name: "Audio / Video", extensions: ["wav", "m4a", "mp3", "flac", "aiff", "aac", "mp4", "mov"] }],
     });
     return typeof selected === "string" ? selected : null;
   }
@@ -483,7 +527,7 @@ export function analyzePronunciationLocal(
   };
 }
 
-function makePeaks(seed: number, n = 52): number[] {
+function makePeaks(seed: number, n = 108): number[] {
   return Array.from({ length: n }, (_, i) => {
     const env = Math.sin(((i + 1) / (n + 1)) * Math.PI);
     const w = 0.32 + 0.68 * Math.abs(Math.sin(i * 0.78 + seed * 1.13) * Math.cos(i * 0.31 + seed));
@@ -504,9 +548,188 @@ class BrowserFixtureBackend implements TakeOneBackend {
         { id: "e3", term: "LUFS", spoken: "响度单位", note: "母带术语" },
       ],
     },
+    modelParams: {},
     themeAccent: "bear",
     appearance: "light",
   };
+
+  private modelFamilies: ModelFamilySpec[] = [
+    {
+      family: "qwen3_tts",
+      displayName: "Qwen3-TTS",
+      subtitle: "本地语音合成模型（Base 克隆 / CustomVoice 预设 / VoiceDesign 设计）",
+      category: "tts",
+      supportsParamPanel: true,
+      presets: [
+        {
+          id: "stable_clone",
+          label: "稳态克隆（推荐）",
+          description: "最贴近母带音色，显著抑制跑偏与漂移",
+          requestOptions: { temperature: 0.85, top_p: 0.8, top_k: 20, repetition_penalty: 1.05 },
+        },
+        {
+          id: "expressive",
+          label: "自然表现力",
+          description: "语调起伏更活跃，适合轻松口播与对话",
+          requestOptions: { temperature: 0.9, top_p: 0.9, top_k: 40, repetition_penalty: 1.05 },
+        },
+        {
+          id: "strict_lock",
+          label: "极稳锁音",
+          description: "极低方差与高一致性，适合短句与解说",
+          requestOptions: { temperature: 0.75, top_p: 0.75, top_k: 15, repetition_penalty: 1.08 },
+        },
+      ],
+      options: [
+        {
+          name: "temperature",
+          scope: "request",
+          valueType: "float",
+          description: "Main codec sampling temperature",
+          defaultValue: 0.9,
+          recommendedValue: 0.85,
+          min: 0.1,
+          max: 1.5,
+          isCore: true,
+        },
+        {
+          name: "top_p",
+          scope: "request",
+          valueType: "float",
+          description: "Main codec nucleus sampling limit",
+          defaultValue: 1.0,
+          recommendedValue: 0.8,
+          min: 0.1,
+          max: 1.0,
+          isCore: true,
+        },
+        {
+          name: "top_k",
+          scope: "request",
+          valueType: "int",
+          description: "Main codec top-k sampling limit",
+          defaultValue: 50,
+          recommendedValue: 20,
+          min: 0,
+          max: 100,
+          isCore: true,
+        },
+        {
+          name: "repetition_penalty",
+          scope: "request",
+          valueType: "float",
+          description: "Main codec repetition penalty",
+          defaultValue: 1.05,
+          recommendedValue: 1.05,
+          min: 0.8,
+          max: 1.5,
+          isCore: true,
+        },
+        {
+          name: "mem_saver",
+          scope: "session",
+          valueType: "bool",
+          description: "Release the talker cached-step graph after each request",
+          defaultValue: false,
+          recommendedValue: true,
+          isCore: true,
+        },
+        {
+          name: "do_sample",
+          scope: "request",
+          valueType: "bool",
+          description: "Sample the main codec stream instead of greedy decoding",
+          defaultValue: true,
+          recommendedValue: true,
+          isCore: false,
+        },
+        {
+          name: "subtalker_temperature",
+          scope: "request",
+          valueType: "float",
+          description: "Subtalker sampling temperature",
+          defaultValue: 0.9,
+          recommendedValue: 0.9,
+          min: 0.1,
+          max: 1.5,
+          isCore: false,
+        },
+        {
+          name: "subtalker_top_p",
+          scope: "request",
+          valueType: "float",
+          description: "Subtalker nucleus sampling limit",
+          defaultValue: 1.0,
+          recommendedValue: 1.0,
+          min: 0.1,
+          max: 1.0,
+          isCore: false,
+        },
+        {
+          name: "subtalker_top_k",
+          scope: "request",
+          valueType: "int",
+          description: "Subtalker top-k sampling limit",
+          defaultValue: 50,
+          recommendedValue: 50,
+          min: 0,
+          max: 100,
+          isCore: false,
+        },
+        {
+          name: "max_tokens",
+          scope: "request",
+          valueType: "int",
+          description: "Maximum generated codec frames per text chunk",
+          defaultValue: 2048,
+          recommendedValue: 2048,
+          min: 64,
+          max: 4096,
+          isCore: false,
+        },
+        {
+          name: "stitch_decode",
+          scope: "session",
+          valueType: "bool",
+          description: "Voice concatenated speech codes of all chunks in one decoder pass",
+          defaultValue: false,
+          recommendedValue: false,
+          isCore: false,
+        },
+        {
+          name: "attention",
+          scope: "session",
+          valueType: "enum",
+          description: "Attention preference for talker and code predictor",
+          defaultValue: "mixed",
+          recommendedValue: "mixed",
+          values: ["mixed", "auto", "eager", "flash"],
+          isCore: false,
+        },
+      ],
+    },
+    {
+      family: "qwen3_asr",
+      displayName: "Qwen3-ASR",
+      subtitle: "离线语音识别，用于音视频导入转写与克隆参考文本提取",
+      category: "asr",
+      supportsParamPanel: false,
+    },
+    {
+      family: "qwen3_forced_aligner",
+      displayName: "Qwen3-ForcedAligner",
+      subtitle: "词级强制对齐，驱动字幕毫秒级时间戳与漏字质检",
+      category: "speech_analysis",
+      supportsParamPanel: false,
+    },
+    {
+      family: "silero_vad",
+      displayName: "Silero VAD",
+      subtitle: "内置 16kHz 语音端点检测，自动切分导入录音段落",
+      category: "vad",
+      supportsParamPanel: false,
+    },
+  ];
 
   private voices: VoiceProfile[] = [
     {
@@ -899,6 +1122,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
       settings: structuredClone(this.settings),
       engineStatus: this.engineStatus,
       models: [...this.models],
+      modelFamilies: structuredClone(this.modelFamilies),
       modelsDirectory: "~/Library/Application Support/TakeOne/models",
       isCustomModelsDirectory: false,
       platform: "macos",
@@ -1050,6 +1274,27 @@ class BrowserFixtureBackend implements TakeOneBackend {
     card.selectedTakeId = takeId;
     const take = card.takes.find((t) => t.id === takeId);
     card.hasQcWarnings = (take?.qcWarnings.length ?? 0) > 0;
+    this.refreshPronunciationOnSnapshots();
+    return structuredClone(snap);
+  }
+
+  async deleteTake(projectId: string, segmentId: string, takeId: string) {
+    const snap = this.snapshots[projectId];
+    const card = snap.cards.find((c) => c.id === segmentId)!;
+    card.takes = card.takes.filter((t) => t.id !== takeId);
+    if (card.selectedTakeId === takeId) {
+      card.selectedTakeId = card.takes[card.takes.length - 1]?.id ?? null;
+    }
+    const nextTake = card.takes.find((t) => t.id === card.selectedTakeId) ?? null;
+    card.hasQcWarnings = (nextTake?.qcWarnings.length ?? 0) > 0;
+    if (!nextTake) {
+      card.syncState = { kind: "missing" };
+      card.waveformPeaks = [];
+      card.alignedWords = [];
+    }
+    snap.readyCount = snap.cards.filter((c) => c.syncState.kind === "upToDate").length;
+    snap.pendingCount = snap.cards.length - snap.readyCount;
+    snap.qcWarningCount = snap.cards.filter((c) => c.hasQcWarnings).length;
     this.refreshPronunciationOnSnapshots();
     return structuredClone(snap);
   }
@@ -1294,11 +1539,67 @@ class BrowserFixtureBackend implements TakeOneBackend {
     return this.engineStatus;
   }
 
+  async restartEngine() {
+    this.engineStatus = {
+      state: "ready",
+      port: 18421,
+      backend: "metal",
+      loadedModel: "qwen3_tts_1_7b_base_q8_0",
+    };
+    return this.engineStatus;
+  }
+
+  private effectiveSessionKey(family: string, params?: ModelFamilyParams): string {
+    const base: Record<string, unknown> = family === "qwen3_tts" ? { mem_saver: true } : {};
+    const merged = { ...base, ...(params?.sessionOptions ?? {}) };
+    const sortedEntries = Object.entries(merged).sort(([a], [b]) => a.localeCompare(b));
+    return JSON.stringify(sortedEntries);
+  }
+
+  async updateModelFamilyParams(
+    family: string,
+    params: ModelFamilyParams,
+  ): Promise<ModelParamsUpdateResult> {
+    const prevSession = this.effectiveSessionKey(family, this.settings.modelParams?.[family]);
+    this.settings.modelParams = {
+      ...(this.settings.modelParams ?? {}),
+      [family]: structuredClone(params),
+    };
+    const nextSession = this.effectiveSessionKey(family, params);
+    return {
+      settings: structuredClone(this.settings),
+      requiresEngineRestart: prevSession !== nextSession && this.engineStatus.state === "ready",
+    };
+  }
+
+  async resetModelFamilyParams(family: string): Promise<ModelParamsUpdateResult> {
+    const prevSession = this.effectiveSessionKey(family, this.settings.modelParams?.[family]);
+    const nextMap = { ...(this.settings.modelParams ?? {}) };
+    delete nextMap[family];
+    this.settings.modelParams = nextMap;
+    const nextSession = this.effectiveSessionKey(family, undefined);
+    return {
+      settings: structuredClone(this.settings),
+      requiresEngineRestart: prevSession !== nextSession && this.engineStatus.state === "ready",
+    };
+  }
+
   async downloadModel(_family: string, packageId: string) {
     const m = this.models.find((x) => x.packageId === packageId);
     if (m) {
       m.isInstalled = true;
       m.sizeBytes = 1_850_000_000;
+      m.installedPath = `~/Library/Application Support/TakeOne/models/${packageId}.gguf`;
+    }
+    return [...this.models];
+  }
+
+  async deleteModel(_family: string, packageId: string) {
+    const m = this.models.find((x) => x.packageId === packageId);
+    if (m && m.family !== "silero_vad") {
+      m.isInstalled = false;
+      m.sizeBytes = null;
+      m.installedPath = null;
     }
     return [...this.models];
   }
@@ -1307,11 +1608,30 @@ class BrowserFixtureBackend implements TakeOneBackend {
     return "";
   }
   async revealPath() {}
+  async inspectAudioFile(audioPath: string): Promise<AudioImportInspection> {
+    return {
+      normalizedWavPath: audioPath,
+      durationMs: 11_400,
+      sampleRate: 24_000,
+      waveformPeaks: makePeaks(17, 72),
+    };
+  }
+  async inspectVoiceReference(voiceId: string): Promise<AudioImportInspection> {
+    return {
+      normalizedWavPath: `/tmp/ref-${voiceId}.wav`,
+      durationMs: 10_800,
+      sampleRate: 24_000,
+      waveformPeaks: makePeaks(voiceId.length + 5, 72),
+    };
+  }
+  async transcribeAudioFile() {
+    return "欢迎回到本期播客，今天我们来实测用一段干净的母带音频克隆专属声音。";
+  }
   async pickDirectory() {
     return null;
   }
   async pickAudioFile() {
-    return null;
+    return "/Users/demo/Desktop/播客母带_主理人.wav";
   }
 }
 

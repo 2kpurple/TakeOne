@@ -80,8 +80,13 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
     await expect(page.getByTestId("inspector-tts-text")).toContainText("五点二十");
   });
 
-  test("3. Continuous queue playback keeps active word highlight while paused", async ({ page }) => {
+  test("3. Continuous queue playback keeps active word highlight while paused with zero layout shift", async ({ page }) => {
     await bootApp(page, 1440, 900);
+
+    const seg1 = page.getByTestId("segment-row-seg-001");
+    const seg2 = page.getByTestId("segment-row-seg-002");
+    const box1Before = await seg1.boundingBox();
+    const box2Before = await seg2.boundingBox();
 
     const playBtn = page.getByTestId("dock-play-btn");
     await playBtn.click();
@@ -90,20 +95,49 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
     await page.waitForTimeout(260);
     await expect(page.getByTestId("word-active-seg-001")).toBeVisible();
 
-    // Pause playback and verify word highlight persists
+    // Zero layout shift while playing
+    const box1Playing = await seg1.boundingBox();
+    const box2Playing = await seg2.boundingBox();
+    expect(Math.abs(box1Playing!.height - box1Before!.height)).toBeLessThan(0.5);
+    expect(Math.abs(box2Playing!.y - box2Before!.y)).toBeLessThan(0.5);
+
+    // Pause playback and verify word highlight persists on the current card
     await playBtn.click();
     await page.waitForTimeout(120);
     await expect(page.getByTestId("word-active-seg-001")).toBeVisible();
+
+    // Selecting another card while paused clears stale playback highlight AND causes 0px layout shift
+    await seg2.click();
+    await expect(page.locator(".segment-row.elevated")).toHaveCount(1);
+    await expect(page.getByTestId("word-active-seg-001")).toHaveCount(0);
+
+    const box1Unselected = await seg1.boundingBox();
+    const box2Selected = await seg2.boundingBox();
+    expect(Math.abs(box1Unselected!.height - box1Before!.height)).toBeLessThan(0.5);
+    expect(Math.abs(box2Selected!.height - box2Before!.height)).toBeLessThan(0.5);
+    expect(Math.abs(box2Selected!.y - box2Before!.y)).toBeLessThan(0.5);
   });
 
-  test("4. Filter triage, top-surfaced QC alert card in Dark mode, and Take A/B compare", async ({ page }) => {
+  test("4. Filter triage, top-surfaced QC alert card in Dark mode, and Take switching in Inspector", async ({ page }) => {
     await bootApp(page, 1440, 900);
 
-    // Quick A/B switch on seg-001 via buttons & keyboard '['
-    await page.getByTestId("quick-take-seg-001-A").click();
-    await expect(page.getByTestId("quick-take-seg-001-A")).toHaveClass(/active/);
+    // Verify thin studio waveform bars (<= 2.5px wide) on segment cards
+    const firstWaveBar = page.locator(".waveform-bar").first();
+    const waveBarBox = await firstWaveBar.boundingBox();
+    expect(waveBarBox).not.toBeNull();
+    expect(waveBarBox!.width).toBeLessThanOrEqual(2.5);
+
+    // Switch takes on seg-001 via right Inspector & keyboard ']'
+    await page.getByTestId("inspector-take-take-01").click();
+    await expect(page.getByTestId("inspector-take-take-01")).toHaveClass(/selected/);
     await page.keyboard.press("]");
-    await expect(page.getByTestId("quick-take-seg-001-B")).toHaveClass(/active/);
+    await expect(page.getByTestId("inspector-take-take-02")).toHaveClass(/selected/);
+    await saveShot(page, "04a-light-workbench-waves-takes.png");
+
+    // Delete take-02 from right Inspector -> removes take-02 and falls back to take-01
+    await page.getByTestId("inspector-take-delete-take-02").click();
+    await expect(page.getByTestId("inspector-take-take-02")).toHaveCount(0);
+    await expect(page.getByTestId("inspector-take-take-01")).toHaveClass(/selected/);
 
     // Switch to Dark mode, filter QC warnings, select seg-003
     await page.getByTestId("toggle-appearance").click();
@@ -136,6 +170,12 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
     await page.getByTestId("sidebar-voice-bank").click();
     await expect(page.getByTestId("voicebank-view")).toBeVisible();
 
+    // First selected voice is cloned (host-lin): verify stored master reference player is visible & playable
+    await expect(page.getByTestId("voicebank-ref-player")).toBeVisible();
+    await page.getByTestId("voicebank-ref-play-btn").click();
+    await expect(page.getByTestId("voicebank-ref-play-btn")).toHaveClass(/active/);
+    await page.getByTestId("voicebank-ref-play-btn").click();
+
     await page.getByTestId("voice-item-narrator-warm").click();
     await expect(page.getByTestId("voicebank-freeze-callout")).toBeVisible();
 
@@ -149,6 +189,21 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
 
     // New frozen cloned voice appears and sidebar badge increments from 3 to 4
     await expect(page.getByTestId("sidebar-voice-bank")).toContainText("4");
+
+    // Test importing a master audio file for voice cloning + one-click ASR
+    await page.getByTestId("voicebank-import-clone-btn").click();
+    await expect(page.getByTestId("clone-import-modal")).toBeVisible();
+    await page.getByTestId("clone-pick-audio-btn").click();
+    await expect(page.getByTestId("clone-audio-preview")).toBeVisible();
+    await expect(page.getByTestId("clone-name-input")).toHaveValue("播客母带_主理人");
+
+    await page.getByTestId("clone-asr-btn").click();
+    await expect(page.getByTestId("clone-reftext-input")).toContainText("欢迎回到本期播客");
+    await saveShot(page, "08-voicebank-import-clone.png");
+
+    await page.getByTestId("clone-submit-btn").click();
+    await expect(page.getByTestId("clone-import-modal")).toHaveCount(0);
+    await expect(page.getByTestId("sidebar-voice-bank")).toContainText("5");
   });
 
   test("6. Settings modal (Engine + Pronunciation Dictionary live preview)", async ({ page }) => {
@@ -156,9 +211,89 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
 
     await page.getByTestId("sidebar-engine-anchor").click();
     await expect(page.getByTestId("settings-modal")).toBeVisible();
+    await expect(page.getByTestId("settings-sidebar")).toBeVisible();
     await expect(page.getByText("audio.cpp 本地推理引擎")).toBeVisible();
 
+    // Verify fixed-size modal geometry across every left-sidebar tab & level-2 drill-down (0px jump)
+    const modalCard = page.getByTestId("settings-modal-card");
+    const initialBox = await modalCard.boundingBox();
+    expect(initialBox).not.toBeNull();
+    expect(Math.round(initialBox!.width)).toBe(860);
+    expect(Math.round(initialBox!.height)).toBe(640);
+
+    // Click dedicated 模型管理 tab -> shows level-1 model family picker list
+    await page.getByTestId("settings-tab-models").click();
+    await expect(page.getByTestId("model-family-row-qwen3_tts")).toBeVisible();
+    await expect(page.getByTestId("model-family-row-qwen3_asr")).toBeVisible();
+    await expect(page.getByTestId("model-family-row-qwen3_forced_aligner")).toBeVisible();
+    await expect(page.getByTestId("model-family-row-silero_vad")).toBeVisible();
+    const modelsListBox = await modalCard.boundingBox();
+    expect(Math.round(modelsListBox!.width)).toBe(860);
+    expect(Math.round(modelsListBox!.height)).toBe(640);
+    await saveShot(page, "07a-settings-models-tab-list.png");
+
+    // Click Qwen3-TTS row -> drills down into level-2 detail subpage at identical fixed size
+    await page.getByTestId("model-family-row-qwen3_tts").click();
+    await expect(page.getByTestId("family-detail-view-qwen3_tts")).toBeVisible();
+    await expect(page.getByTestId("family-params-panel-qwen3_tts")).toBeVisible();
+    const ttsBox = await modalCard.boundingBox();
+    expect(Math.round(ttsBox!.width)).toBe(860);
+    expect(Math.round(ttsBox!.height)).toBe(640);
+
+    await expect(page.getByTestId("family-preset-badge-qwen3_tts")).toHaveText("稳态克隆（推荐）");
+    await expect(page.getByTestId("param-qwen3_tts-temperature")).toHaveValue("0.85");
+
+    // Model file management: download an uninstalled package and then delete it with 2-step confirmation
+    await page.getByTestId("model-download-qwen3_tts_1_7b_voicedesign_q8_0").click();
+    await expect(page.getByTestId("model-delete-qwen3_tts_1_7b_voicedesign_q8_0")).toBeVisible();
+    await page.getByTestId("model-delete-qwen3_tts_1_7b_voicedesign_q8_0").click();
+    await page.getByTestId("model-delete-confirm-qwen3_tts_1_7b_voicedesign_q8_0").click();
+    await expect(page.getByTestId("model-download-qwen3_tts_1_7b_voicedesign_q8_0")).toBeVisible();
+
+    // Switching request-level preset updates values hot with zero restart banner
+    await page.getByTestId("param-preset-qwen3_tts-strict_lock").click();
+    await expect(page.getByTestId("param-qwen3_tts-temperature")).toHaveValue("0.75");
+    await expect(page.getByTestId("param-qwen3_tts-top_k")).toHaveValue("15");
+    await expect(page.getByTestId("family-preset-badge-qwen3_tts")).toHaveText("极稳锁音");
+    await expect(page.getByTestId("family-restart-banner-qwen3_tts")).toHaveCount(0);
+
+    // Customizing a request param flips badge to 自定义参数 without triggering restart banner
+    await page.getByTestId("param-qwen3_tts-temperature").fill("0.78");
+    await expect(page.getByTestId("family-preset-badge-qwen3_tts")).toHaveText("自定义参数");
+    await expect(page.getByTestId("family-restart-banner-qwen3_tts")).toHaveCount(0);
+
+    // Expanding advanced options reveals spec-driven advanced controls
+    await page.getByTestId("family-advanced-toggle-qwen3_tts").click();
+    await expect(page.getByTestId("family-advanced-list-qwen3_tts")).toBeVisible();
+    await expect(page.getByTestId("param-qwen3_tts-stitch_decode")).toBeVisible();
+    await expect(page.getByTestId("param-qwen3_tts-attention")).toBeVisible();
+
+    // Toggling a session option shows the restart banner, and clicking restart clears it
+    await page.getByTestId("param-qwen3_tts-mem_saver").click();
+    await expect(page.getByTestId("family-restart-banner-qwen3_tts")).toBeVisible();
+    await saveShot(page, "07b-settings-models-tab-qwen3tts.png");
+    await page.getByTestId("family-restart-engine-btn-qwen3_tts").click();
+    await expect(page.getByTestId("family-restart-banner-qwen3_tts")).toHaveCount(0);
+
+    // Reset restores recommended defaults
+    await page.getByTestId("param-reset-qwen3_tts").click();
+    await expect(page.getByTestId("param-qwen3_tts-temperature")).toHaveValue("0.85");
+    await expect(page.getByTestId("family-preset-badge-qwen3_tts")).toHaveText("稳态克隆（推荐）");
+
+    // Back to 模型管理 level-1 -> open Qwen3-ASR -> verify no TTS parameter panel and identical modal size
+    await page.getByTestId("family-detail-back-btn").click();
+    await expect(page.getByTestId("model-family-row-qwen3_asr")).toBeVisible();
+    await page.getByTestId("model-family-row-qwen3_asr").click();
+    await expect(page.getByTestId("family-detail-view-qwen3_asr")).toBeVisible();
+    await expect(page.getByTestId("family-params-panel-qwen3_asr")).toHaveCount(0);
+    const asrBox = await modalCard.boundingBox();
+    expect(Math.round(asrBox!.width)).toBe(860);
+    expect(Math.round(asrBox!.height)).toBe(640);
+
     await page.getByTestId("settings-tab-pronunciation").click();
+    const pronBox = await modalCard.boundingBox();
+    expect(Math.round(pronBox!.width)).toBe(860);
+    expect(Math.round(pronBox!.height)).toBe(640);
     await page.getByTestId("pron-preview-input").fill("2026 年实测 Kimi 与 Qwen3 表现。");
     await page.getByTestId("dict-term-input").fill("Kimi");
     await page.getByTestId("dict-spoken-input").fill("奇米");

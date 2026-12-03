@@ -4,7 +4,7 @@ import react from "@vitejs/plugin-react";
 export default defineConfig({
   base: "./",
   plugins: [react()],
-  cacheDir: "/tmp/takeone-vite-cache",
+  cacheDir: "./tmp/vite-cache",
   clearScreen: false,
   server: {
     port: 1420,

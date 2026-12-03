@@ -327,6 +327,51 @@ impl Default for ModelDownloadMirror {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFamilyParams {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_options: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_options: BTreeMap<String, serde_json::Value>,
+}
+
+impl ModelFamilyParams {
+    /// TakeOne's curated recommended defaults for a model family.
+    /// Kept separate from raw checkpoint defaults so cloning/studio quality stays consistent.
+    pub fn recommended_defaults(family: &str) -> Self {
+        let mut request_options = BTreeMap::new();
+        let mut session_options = BTreeMap::new();
+        if family == "qwen3_tts" {
+            request_options.insert("temperature".into(), serde_json::json!(0.85));
+            request_options.insert("top_p".into(), serde_json::json!(0.8));
+            request_options.insert("top_k".into(), serde_json::json!(20));
+            request_options.insert("repetition_penalty".into(), serde_json::json!(1.05));
+            session_options.insert("mem_saver".into(), serde_json::json!(true));
+        }
+        Self {
+            request_options,
+            session_options,
+        }
+    }
+
+    /// Merge user overrides on top of recommended defaults for the given family.
+    pub fn merged_with_defaults(&self, family: &str) -> Self {
+        let mut effective = Self::recommended_defaults(family);
+        for (k, v) in &self.request_options {
+            if !v.is_null() {
+                effective.request_options.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in &self.session_options {
+            if !v.is_null() {
+                effective.session_options.insert(k.clone(), v.clone());
+            }
+        }
+        effective
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TakeOneSettings {
@@ -339,9 +384,20 @@ pub struct TakeOneSettings {
     #[serde(default)]
     pub pronunciation: PronunciationConfig,
     #[serde(default)]
+    pub model_params: BTreeMap<String, ModelFamilyParams>,
+    #[serde(default)]
     pub theme_accent: Option<String>,
     #[serde(default)]
     pub appearance: Option<String>,
+}
+
+impl TakeOneSettings {
+    pub fn effective_family_params(&self, family: &str) -> ModelFamilyParams {
+        match self.model_params.get(family) {
+            Some(user_params) => user_params.merged_with_defaults(family),
+            None => ModelFamilyParams::recommended_defaults(family),
+        }
+    }
 }
 
 impl Default for TakeOneSettings {
@@ -351,6 +407,7 @@ impl Default for TakeOneSettings {
             models_directory_path: None,
             download_mirror: ModelDownloadMirror::Modelscope,
             pronunciation: PronunciationConfig::default(),
+            model_params: BTreeMap::new(),
             theme_accent: Some("bear".to_string()),
             appearance: Some("light".to_string()),
         }

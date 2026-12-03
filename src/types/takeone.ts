@@ -223,11 +223,52 @@ export interface WorkbenchSnapshot {
   masterWavPath?: string | null;
 }
 
+export interface ModelFamilyParams {
+  requestOptions: Record<string, unknown>;
+  sessionOptions: Record<string, unknown>;
+}
+
+export interface ModelOptionSpec {
+  name: string;
+  scope: "request" | "session";
+  valueType: "float" | "int" | "bool" | "enum" | "string";
+  description: string;
+  defaultValue?: unknown;
+  recommendedValue?: unknown;
+  min?: number | null;
+  max?: number | null;
+  values?: string[];
+  isCore: boolean;
+}
+
+export interface ModelParamPreset {
+  id: string;
+  label: string;
+  description: string;
+  requestOptions: Record<string, unknown>;
+}
+
+export interface ModelFamilySpec {
+  family: string;
+  displayName: string;
+  subtitle: string;
+  category: string;
+  supportsParamPanel: boolean;
+  presets?: ModelParamPreset[];
+  options?: ModelOptionSpec[];
+}
+
+export interface ModelParamsUpdateResult {
+  settings: TakeOneSettings;
+  requiresEngineRestart: boolean;
+}
+
 export interface TakeOneSettings {
   schemaVersion: number;
   modelsDirectoryPath?: string | null;
   downloadMirror: ModelDownloadMirror;
   pronunciation: PronunciationConfig;
+  modelParams?: Record<string, ModelFamilyParams>;
   themeAccent?: string | null;
   appearance?: string | null;
 }
@@ -251,6 +292,7 @@ export interface ModelInventoryEntry {
   downloadFile?: string | null;
   hfRepo?: string | null;
   msRepo?: string | null;
+  installedPath?: string | null;
 }
 
 export interface BootstrapPayload {
@@ -259,6 +301,7 @@ export interface BootstrapPayload {
   settings: TakeOneSettings;
   engineStatus: EngineStatus;
   models: ModelInventoryEntry[];
+  modelFamilies: ModelFamilySpec[];
   modelsDirectory: string;
   isCustomModelsDirectory: boolean;
   platform: string;
@@ -281,4 +324,11 @@ export interface VoiceAuditionResult {
   durationMs: number;
   waveformPeaks: number[];
   seed: number;
+}
+
+export interface AudioImportInspection {
+  normalizedWavPath: string;
+  durationMs: number;
+  sampleRate: number;
+  waveformPeaks: number[];
 }

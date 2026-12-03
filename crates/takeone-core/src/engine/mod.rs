@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 use crate::domain::{
-    AlignedWord, CoreError, CoreResult, CustomVoiceId, EngineBackend, EngineStatus, SpeechSegment,
-    SynthesisMetrics,
+    AlignedWord, CoreError, CoreResult, CustomVoiceId, EngineBackend, EngineStatus,
+    ModelFamilyParams, SpeechSegment, SynthesisMetrics,
 };
 use crate::store::paths::ExclusiveFileLock;
 
@@ -38,6 +38,7 @@ pub struct EngineLaunchConfig {
     pub engine_directory: PathBuf,
     pub runtime_directory: PathBuf,
     pub models: Vec<ConfiguredServerModel>,
+    pub model_params: BTreeMap<String, ModelFamilyParams>,
     pub max_loaded_models: usize,
     pub idle_unload_ms: u64,
     pub min_free_memory_mb: u64,
@@ -74,11 +75,13 @@ impl TtsVoiceMode {
 
 #[derive(Debug, Clone)]
 pub struct TtsRequest {
+    pub family: String,
     pub text: String,
     pub voice_mode: TtsVoiceMode,
     pub language: Option<String>,
     pub speed: Option<f64>,
     pub seed: Option<u32>,
+    pub request_options: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +182,48 @@ pub fn generate_server_config_json(
                 );
             }
             obj.insert("session_options".into(), serde_json::Value::Object(session_opts));
+        } else {
+            let defaults = ModelFamilyParams::recommended_defaults(&model.family);
+            let effective = config
+                .model_params
+                .get(&model.family)
+                .map(|p| p.merged_with_defaults(&model.family))
+                .unwrap_or_else(|| defaults.clone());
+
+            if !effective.session_options.is_empty() {
+                let mut session_opts = serde_json::Map::new();
+                for (k, v) in &effective.session_options {
+                    if v.is_null() {
+                        continue;
+                    }
+                    let qualified = if k.contains('.') {
+                        k.clone()
+                    } else {
+                        format!("{}.{}", model.family, k)
+                    };
+                    session_opts.insert(qualified, v.clone());
+                }
+                if !session_opts.is_empty() {
+                    obj.insert("session_options".into(), serde_json::Value::Object(session_opts));
+                }
+            }
+
+            // Keep static baseline sampling defaults in server.json so audiocpp_server validates them
+            // on startup while live per-request option tweaks stay hot-reloadable without changing config_hash.
+            if !defaults.request_options.is_empty() {
+                let mut default_req = serde_json::Map::new();
+                for (k, v) in &defaults.request_options {
+                    if !v.is_null() {
+                        default_req.insert(k.clone(), v.clone());
+                    }
+                }
+                if !default_req.is_empty() {
+                    obj.insert(
+                        "default_request_options".into(),
+                        serde_json::Value::Object(default_req),
+                    );
+                }
+            }
         }
 
         entries.push(serde_json::Value::Object(obj));
@@ -224,14 +269,41 @@ pub fn generate_server_config_json(
 pub fn build_speech_request_payload(request: &TtsRequest) -> serde_json::Value {
     let mut body: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let mut options: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let family = request.family.as_str();
+
+    // Apply user-configured live request options (hot-reloaded without restarting audiocpp_server).
+    // Protocol-managed keys are always owned by the adapter below.
+    for (k, v) in &request.request_options {
+        if v.is_null() {
+            continue;
+        }
+        if matches!(
+            k.as_str(),
+            "x_vector_only_mode"
+                | "voice_id"
+                | "speaker"
+                | "reference_text"
+                | "instruct"
+                | "instructions"
+                | "seed"
+                | "language"
+                | "speed"
+        ) {
+            continue;
+        }
+        options.insert(k.clone(), v.clone());
+    }
 
     body.insert("model".into(), serde_json::json!(request.voice_mode.model_id()));
     body.insert("input".into(), serde_json::json!(request.text));
 
-    // Omit default 1.0 speed because models without speed support reject explicit speed fields.
-    if let Some(speed) = request.speed {
-        if (speed - 1.0).abs() > 0.001 {
-            body.insert("speed".into(), serde_json::json!(speed));
+    // Qwen3-TTS does not natively accept `speed` (speed is simulated via pitch-preserving master time-stretch).
+    // Other TTS families that support `speed` receive it only when != 1.0.
+    if family != "qwen3_tts" {
+        if let Some(speed) = request.speed {
+            if (speed - 1.0).abs() > 0.001 {
+                body.insert("speed".into(), serde_json::json!(speed));
+            }
         }
     }
     if let Some(seed) = request.seed {
@@ -266,8 +338,17 @@ pub fn build_speech_request_payload(request: &TtsRequest) -> serde_json::Value {
                 "voice_ref".into(),
                 serde_json::json!(reference_audio_path.to_string_lossy()),
             );
-            body.insert("reference_text".into(), serde_json::json!(reference_text));
-            options.insert("x_vector_only_mode".into(), serde_json::json!(false));
+            let trimmed_ref = reference_text.trim();
+            if family == "qwen3_tts" {
+                if trimmed_ref.is_empty() {
+                    options.insert("x_vector_only_mode".into(), serde_json::json!(true));
+                } else {
+                    body.insert("reference_text".into(), serde_json::json!(trimmed_ref));
+                    options.insert("x_vector_only_mode".into(), serde_json::json!(false));
+                }
+            } else if !trimmed_ref.is_empty() {
+                body.insert("reference_text".into(), serde_json::json!(trimmed_ref));
+            }
         }
     }
 
@@ -389,16 +470,6 @@ impl LocalAudioEngine {
     }
 
     pub async fn ensure_started(&self) -> CoreResult<u16> {
-        let existing_port = {
-            let guard = self.state.lock().await;
-            guard.port
-        };
-        if let Some(port) = existing_port {
-            if self.check_health(port).await {
-                return Ok(port);
-            }
-        }
-
         let config = {
             let guard = self.state.lock().await;
             guard
@@ -436,6 +507,18 @@ impl LocalAudioEngine {
                     };
                     return Ok(rec.port);
                 }
+                // Config changed or unhealthy: terminate stale server so we never leak a second process
+                {
+                    let mut guard = self.state.lock().await;
+                    if let Some(mut child) = guard.child.take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    } else {
+                        terminate_pid(rec.pid);
+                    }
+                    guard.port = None;
+                }
+                let _ = fs::remove_file(&lock_json_path);
             }
         }
 
@@ -919,6 +1002,7 @@ mod tests {
                 },
             ],
             max_loaded_models: 1,
+            model_params: BTreeMap::new(),
             idle_unload_ms: 180_000,
             min_free_memory_mb: 2048,
             busy_timeout_ms: 300_000,
@@ -928,17 +1012,51 @@ mod tests {
         let (_json2, hash2) = generate_server_config_json(&cfg, EngineBackend::Metal, 19090).unwrap();
         assert_eq!(hash1, hash2);
         assert!(json1.contains("\"task\": \"tts\""));
+        assert!(json1.contains("\"default_request_options\""));
+        assert!(json1.contains("\"top_k\": 20"));
+        assert!(json1.contains("\"qwen3_tts.mem_saver\": true"));
         assert!(json1.contains("\"qwen3_asr.vad_model_path\""));
         assert!(json1.contains("\"qwen3_asr.forced_aligner_path\""));
         assert!(json1.contains("\"task\": \"vad\""));
+
+        // Request-level param tweaks must NOT invalidate config_hash (hot-reload without server restart)
+        let mut cfg_req_tweak = cfg.clone();
+        let mut qwen_req = ModelFamilyParams::default();
+        qwen_req
+            .request_options
+            .insert("temperature".into(), serde_json::json!(0.72));
+        cfg_req_tweak
+            .model_params
+            .insert("qwen3_tts".into(), qwen_req);
+        let (_, hash_req_tweak) =
+            generate_server_config_json(&cfg_req_tweak, EngineBackend::Metal, 18080).unwrap();
+        assert_eq!(hash1, hash_req_tweak);
+
+        // Session-level param tweaks MUST invalidate config_hash and emit qualified key
+        let mut cfg_sess_tweak = cfg.clone();
+        let mut qwen_sess = ModelFamilyParams::default();
+        qwen_sess
+            .session_options
+            .insert("stitch_decode".into(), serde_json::json!(true));
+        cfg_sess_tweak
+            .model_params
+            .insert("qwen3_tts".into(), qwen_sess);
+        let (json_sess, hash_sess_tweak) =
+            generate_server_config_json(&cfg_sess_tweak, EngineBackend::Metal, 18080).unwrap();
+        assert_ne!(hash1, hash_sess_tweak);
+        assert!(json_sess.contains("\"qwen3_tts.stitch_decode\": true"));
 
         let (_, hash_cpu) = generate_server_config_json(&cfg, EngineBackend::Cpu, 18080).unwrap();
         assert_ne!(hash1, hash_cpu);
     }
 
     #[test]
-    fn speech_payload_matches_audiocpp_wire_protocol() {
+    fn speech_payload_matches_audiocpp_wire_protocol_and_real_spec() {
+        let mut qwen_opts = BTreeMap::new();
+        qwen_opts.insert("temperature".into(), serde_json::json!(0.78));
+        qwen_opts.insert("top_k".into(), serde_json::json!(15));
         let clone_req = TtsRequest {
+            family: "qwen3_tts".into(),
             text: "你好世界".into(),
             voice_mode: TtsVoiceMode::CloneIcl {
                 model_id: "qwen3_tts_1_7b_base_q8_0".into(),
@@ -946,28 +1064,92 @@ mod tests {
                 reference_text: "参考文本".into(),
             },
             language: Some("zh".into()),
-            speed: Some(1.0),
+            speed: Some(1.25),
             seed: Some(42),
+            request_options: qwen_opts,
         };
         let payload = build_speech_request_payload(&clone_req);
         assert_eq!(payload["voice_ref"], "/tmp/ref.wav");
         assert_eq!(payload["reference_text"], "参考文本");
         assert_eq!(payload["options"]["x_vector_only_mode"], false);
+        assert_eq!(payload["options"]["temperature"], 0.78);
+        assert_eq!(payload["options"]["top_k"], 15);
+        // Qwen3-TTS omits unsupported `speed`; speed is applied via pitch-preserving master time-stretch
         assert!(payload.get("speed").is_none());
         assert!(payload.get("reference_audio").is_none());
 
-        let vd_req = TtsRequest {
+        // Non-Qwen3 family preserves explicit speed and omits Qwen3-specific x_vector_only_mode
+        let cosy_req = TtsRequest {
+            family: "cosyvoice3".into(),
             text: "你好世界".into(),
-            voice_mode: TtsVoiceMode::VoiceDesign {
-                model_id: "qwen3_tts_1_7b_voicedesign_q8_0".into(),
-                instruct: "温暖女声".into(),
+            voice_mode: TtsVoiceMode::CloneIcl {
+                model_id: "cosyvoice3_0_5b".into(),
+                reference_audio_path: PathBuf::from("/tmp/ref.wav"),
+                reference_text: "参考文本".into(),
             },
-            language: None,
+            language: Some("zh".into()),
             speed: Some(1.15),
             seed: None,
+            request_options: BTreeMap::new(),
         };
-        let vd_payload = build_speech_request_payload(&vd_req);
-        assert_eq!(vd_payload["instructions"], "温暖女声");
-        assert_eq!(vd_payload["speed"], 1.15);
+        let cosy_payload = build_speech_request_payload(&cosy_req);
+        assert_eq!(cosy_payload["speed"], 1.15);
+        assert!(cosy_payload.get("options").is_none());
+
+        // Drift check against actual .engine/macos-arm64/model_specs/qwen3_tts.json when present
+        let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.engine/macos-arm64/model_specs/qwen3_tts.json");
+        if spec_path.exists() {
+            let spec: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&spec_path).unwrap()).unwrap();
+            let req_names: std::collections::HashSet<&str> = spec["options"]["request"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|o| o["name"].as_str())
+                .collect();
+            let sess_names: std::collections::HashSet<&str> = spec["options"]["session"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|o| o["name"].as_str())
+                .collect();
+
+            let cfg = EngineLaunchConfig {
+                engine_directory: PathBuf::from("/tmp/engine"),
+                runtime_directory: PathBuf::from("/tmp/runtime"),
+                models: vec![ConfiguredServerModel {
+                    id: "qwen3_tts_1_7b_base_q8_0".into(),
+                    family: "qwen3_tts".into(),
+                    path: PathBuf::from("/tmp/models/tts.gguf"),
+                    task: "tts".into(),
+                    mode: "offline".into(),
+                }],
+                model_params: BTreeMap::new(),
+                max_loaded_models: 1,
+                idle_unload_ms: 180_000,
+                min_free_memory_mb: 0,
+                busy_timeout_ms: 300_000,
+            };
+            let (server_json, _) = generate_server_config_json(&cfg, EngineBackend::Metal, 18080).unwrap();
+            let parsed_server: serde_json::Value = serde_json::from_str(&server_json).unwrap();
+            let qwen_entry = parsed_server["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["family"] == "qwen3_tts")
+                .unwrap();
+
+            for key in qwen_entry["default_request_options"].as_object().unwrap().keys() {
+                assert!(req_names.contains(key.as_str()), "unknown qwen3_tts request option: {}", key);
+            }
+            for key in qwen_entry["session_options"].as_object().unwrap().keys() {
+                let bare = key.strip_prefix("qwen3_tts.").unwrap_or(key);
+                assert!(sess_names.contains(bare), "unknown qwen3_tts session option: {}", key);
+            }
+            for key in payload["options"].as_object().unwrap().keys() {
+                assert!(req_names.contains(key.as_str()), "unknown qwen3_tts payload option: {}", key);
+            }
+        }
     }
 }

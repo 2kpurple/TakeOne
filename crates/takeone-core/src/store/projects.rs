@@ -1,9 +1,11 @@
 use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use crate::domain::{
     slug_id, AlignedWord, CastAssignment, CoreError, CoreResult, ExportSegmentTimelineInput,
@@ -364,7 +366,7 @@ impl ProjectStore {
             let waveform_peaks = selected_take
                 .map(|t| project_dir.join(&t.audio_file))
                 .filter(|p| p.exists())
-                .and_then(|p| AudioProcessor::extract_waveform_peaks(&p, 64).ok())
+                .and_then(|p| AudioProcessor::extract_waveform_peaks(&p, 112).ok())
                 .unwrap_or_default();
 
             let has_qc_warnings = selected_take
@@ -717,6 +719,50 @@ impl ProjectOrchestrator {
         self.project_store.load_snapshot(project_dir, pronunciation)
     }
 
+    pub fn delete_take(
+        &self,
+        project_dir: &Path,
+        segment_id: &str,
+        take_id: &str,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        let config = self.project_store.load_config(project_dir)?;
+        let mut manifest = self.project_store.load_manifest(project_dir, &config.id)?;
+        let entry = manifest
+            .segments
+            .iter_mut()
+            .find(|s| s.id == segment_id)
+            .ok_or_else(|| CoreError::SegmentNotFound(segment_id.to_string()))?;
+
+        let pos = entry
+            .takes
+            .iter()
+            .position(|t| t.id == take_id)
+            .ok_or_else(|| CoreError::TakeNotFound {
+                segment_id: segment_id.to_string(),
+                take_id: take_id.to_string(),
+            })?;
+
+        let removed = entry.takes.remove(pos);
+        let audio_path = project_dir.join(&removed.audio_file);
+        if audio_path.exists() {
+            let _ = fs::remove_file(&audio_path);
+        }
+        if let Some(ref rel_align) = removed.align_file {
+            let align_path = project_dir.join(rel_align);
+            if align_path.exists() {
+                let _ = fs::remove_file(&align_path);
+            }
+        }
+
+        if entry.selected_take_id.as_deref() == Some(take_id) {
+            entry.selected_take_id = entry.takes.last().map(|t| t.id.clone());
+        }
+        manifest.updated_at = Utc::now();
+        self.project_store.save_manifest(&manifest, project_dir)?;
+        self.project_store.load_snapshot(project_dir, pronunciation)
+    }
+
     /// Incremental synthesis: skips unchanged segments whose fingerprint matches their selected take.
     pub async fn render_project<C: AudioInferenceClient>(
         &self,
@@ -835,21 +881,38 @@ impl ProjectOrchestrator {
     ) -> CoreResult<VoiceAuditionResult> {
         let voice = self.voice_store.get(voice_id)?;
         let analysis = PronunciationNormalizer::analyze(raw_text, pronunciation);
-        let voice_mode = self.build_voice_mode(&voice, None, models)?;
+        let effective_speed = voice.default_speed;
+        let (voice_mode, family) =
+            self.build_voice_mode(&voice, None, models, effective_speed)?;
         let seed: u32 = rand::rng().random_range(1..1_000_000);
 
         let audition_dir = self.paths.runtime_directory.join("auditions");
         fs::create_dir_all(&audition_dir)?;
         let audio_path = audition_dir.join(format!("{}-{}.wav", slug_id(voice_id, "voice"), seed));
+        let request_options = TakeOnePaths::load_settings(&self.paths.settings_file)
+            .effective_family_params(&family)
+            .request_options;
 
         let req = TtsRequest {
+            family: family.clone(),
             text: analysis.spoken_text.clone(),
             voice_mode,
             language: voice.language.clone(),
-            speed: Some(voice.default_speed),
+            speed: Some(effective_speed),
             seed: Some(seed),
+            request_options,
         };
         let _metrics = client.synthesize(&req, &audio_path).await?;
+        if family == "qwen3_tts"
+            && !matches!(voice.source, VoiceSource::Cloned { .. })
+            && (effective_speed - 1.0).abs() > 0.01
+        {
+            AudioProcessor::time_stretch_pitch_preserving(
+                &audio_path,
+                &audio_path,
+                effective_speed,
+            )?;
+        }
         let stats = AudioProcessor::analyze_wav(&audio_path)?;
         let peaks = AudioProcessor::extract_waveform_peaks(&audio_path, 72)?;
 
@@ -978,28 +1041,48 @@ impl ProjectOrchestrator {
         let rel_align = format!("takes/{}/{}.align.json", seg.id, take_id);
         let audio_path = project_dir.join(&rel_audio);
         let align_path = project_dir.join(&rel_align);
-        let voice_mode =
-            self.build_voice_mode(voice, seg.directives.emotion.as_deref(), models)?;
+        let effective_speed = seg.directives.speed.unwrap_or(voice.default_speed);
+        let (voice_mode, family) = self.build_voice_mode(
+            voice,
+            seg.directives.emotion.as_deref(),
+            models,
+            effective_speed,
+        )?;
+        let needs_post_stretch = family == "qwen3_tts"
+            && !matches!(voice.source, VoiceSource::Cloned { .. })
+            && (effective_speed - 1.0).abs() > 0.01;
+        let request_options = TakeOnePaths::load_settings(&self.paths.settings_file)
+            .effective_family_params(&family)
+            .request_options;
 
         let mut last_record: Option<TakeRecord> = None;
 
         for attempt in 0..3 {
             let seed: u32 = rand::rng().random_range(1..1_000_000);
             let req = TtsRequest {
+                family: family.clone(),
                 text: seg.resolved_tts_text.clone(),
                 voice_mode: voice_mode.clone(),
                 language: voice.language.clone(),
-                speed: seg.directives.speed.or(Some(voice.default_speed)),
+                speed: Some(effective_speed),
                 seed: Some(seed),
+                request_options: request_options.clone(),
             };
             let metrics = client.synthesize(&req, &audio_path).await?;
+            if needs_post_stretch {
+                AudioProcessor::time_stretch_pitch_preserving(
+                    &audio_path,
+                    &audio_path,
+                    effective_speed,
+                )?;
+            }
             let stats = AudioProcessor::analyze_wav(&audio_path)?;
 
             let mut aligned_words = Vec::new();
             let mut align_file = None;
-            if let Some(ref aligner_id) = models.aligner {
+            if let Some(ref aligner) = models.aligner {
                 let align_req = AlignRequest {
-                    model_id: aligner_id.clone(),
+                    model_id: aligner.id.clone(),
                     audio_path: audio_path.clone(),
                     text: seg.resolved_tts_text.clone(),
                     language: "Chinese".to_string(),
@@ -1052,44 +1135,56 @@ impl ProjectOrchestrator {
         voice: &crate::domain::VoiceProfile,
         emotion: Option<&str>,
         models: &ResolvedModelSet,
-    ) -> CoreResult<TtsVoiceMode> {
+        effective_speed: f64,
+    ) -> CoreResult<(TtsVoiceMode, String)> {
         match &voice.source {
             VoiceSource::Cloned {
                 reference_text, ..
             } => {
-                let model_id = models
+                let model = models
                     .base_tts
                     .clone()
                     .ok_or_else(|| CoreError::Engine("未安装 Qwen3-TTS Base 克隆模型".into()))?;
-                let ref_path = self
+                let mut ref_path = self
                     .voice_store
                     .resolve_reference_audio(voice)
                     .ok_or_else(|| CoreError::FileNotFound("克隆参考音频缺失".into()))?;
-                Ok(TtsVoiceMode::CloneIcl {
-                    model_id,
-                    reference_audio_path: ref_path,
-                    reference_text: reference_text.clone(),
-                })
+                // Qwen3-TTS has no native `speed` parameter: pace-match cloning by feeding
+                // a pitch-preserving time-stretched copy of the reference master audio.
+                if model.family == "qwen3_tts" && (effective_speed - 1.0).abs() > 0.01 {
+                    ref_path = self.prepare_speed_matched_reference(&ref_path, effective_speed)?;
+                }
+                Ok((
+                    TtsVoiceMode::CloneIcl {
+                        model_id: model.id,
+                        reference_audio_path: ref_path,
+                        reference_text: reference_text.clone(),
+                    },
+                    model.family,
+                ))
             }
             VoiceSource::Preset {
                 voice_id,
                 default_instruct,
             } => {
-                let model_id = models
+                let model = models
                     .custom_voice_tts
                     .clone()
                     .ok_or_else(|| CoreError::Engine("未安装 Qwen3-TTS CustomVoice 预设模型".into()))?;
                 let instruct = emotion
                     .map(String::from)
                     .or_else(|| default_instruct.clone());
-                Ok(TtsVoiceMode::CustomVoice {
-                    model_id,
-                    voice: *voice_id,
-                    instruct,
-                })
+                Ok((
+                    TtsVoiceMode::CustomVoice {
+                        model_id: model.id,
+                        voice: *voice_id,
+                        instruct,
+                    },
+                    model.family,
+                ))
             }
             VoiceSource::Designed { instruct } => {
-                let model_id = models
+                let model = models
                     .voice_design_tts
                     .clone()
                     .ok_or_else(|| CoreError::Engine("未安装 Qwen3-TTS VoiceDesign 设计模型".into()))?;
@@ -1097,12 +1192,61 @@ impl ProjectOrchestrator {
                     Some(e) if !e.trim().is_empty() => format!("{}，{}", instruct, e.trim()),
                     _ => instruct.clone(),
                 };
-                Ok(TtsVoiceMode::VoiceDesign {
-                    model_id,
-                    instruct: merged,
-                })
+                Ok((
+                    TtsVoiceMode::VoiceDesign {
+                        model_id: model.id,
+                        instruct: merged,
+                    },
+                    model.family,
+                ))
             }
         }
+    }
+
+    fn prepare_speed_matched_reference(
+        &self,
+        ref_wav: &Path,
+        speed: f64,
+    ) -> CoreResult<PathBuf> {
+        let clamped = speed.clamp(0.5, 2.0);
+        if (clamped - 1.0).abs() <= 0.01 {
+            return Ok(ref_wav.to_path_buf());
+        }
+        let meta = fs::metadata(ref_wav)?;
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let speed_x100 = (clamped * 100.0).round() as u32;
+
+        let mut hasher = Sha256::new();
+        hasher.update(ref_wav.to_string_lossy().as_bytes());
+        hasher.update(b"\n");
+        hasher.update(meta.len().to_le_bytes());
+        hasher.update(modified_nanos.to_le_bytes());
+        hasher.update(speed_x100.to_le_bytes());
+        let hash_hex = hex::encode(hasher.finalize());
+
+        let stem = ref_wav
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| slug_id(s, "ref"))
+            .unwrap_or_else(|| "ref".to_string());
+        let cache_dir = self.paths.runtime_directory.join("stretched-refs");
+        fs::create_dir_all(&cache_dir)?;
+        let cached_wav = cache_dir.join(format!("{}-{}-x{}.wav", stem, &hash_hex[..12], speed_x100));
+
+        if cached_wav
+            .metadata()
+            .map(|m| m.len() > 44)
+            .unwrap_or(false)
+        {
+            return Ok(cached_wav);
+        }
+
+        AudioProcessor::time_stretch_pitch_preserving(ref_wav, &cached_wav, clamped)
     }
 }
 
@@ -1119,6 +1263,7 @@ mod tests {
     use super::*;
     use crate::domain::{CustomVoiceId, PronunciationEntry, SynthesisMetrics};
     use crate::engine::{AsrRequest, TranscriptionResult};
+    use crate::store::models::ResolvedModel;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tempfile::tempdir;
@@ -1126,6 +1271,7 @@ mod tests {
     struct FakeInference {
         synth_calls: AtomicUsize,
         synth_texts: Mutex<Vec<String>>,
+        synth_requests: Mutex<Vec<TtsRequest>>,
         silent_first_attempt: bool,
     }
 
@@ -1138,6 +1284,7 @@ mod tests {
             Box::pin(async move {
                 let call_idx = self.synth_calls.fetch_add(1, Ordering::SeqCst);
                 self.synth_texts.lock().unwrap().push(request.text.clone());
+                self.synth_requests.lock().unwrap().push(request.clone());
 
                 let sr = 24_000u32;
                 let frames = sr as usize / 2;
@@ -1230,17 +1377,18 @@ mod tests {
 
         let orch = ProjectOrchestrator::new(paths.clone());
         let models = ResolvedModelSet {
-            base_tts: Some("qwen3_tts_base".into()),
-            custom_voice_tts: Some("qwen3_tts_custom".into()),
-            voice_design_tts: Some("qwen3_tts_design".into()),
-            asr: Some("qwen3_asr".into()),
-            aligner: Some("qwen3_align".into()),
+            base_tts: Some(ResolvedModel::new("qwen3_tts_base", "qwen3_tts")),
+            custom_voice_tts: Some(ResolvedModel::new("qwen3_tts_custom", "qwen3_tts")),
+            voice_design_tts: Some(ResolvedModel::new("qwen3_tts_design", "qwen3_tts")),
+            asr: Some(ResolvedModel::new("qwen3_asr", "qwen3_asr")),
+            aligner: Some(ResolvedModel::new("qwen3_align", "qwen3_forced_aligner")),
         };
 
         // Attempt 1 returns dead silence -> orchestrator auto-retries with new seed!
         let fake = FakeInference {
             synth_calls: AtomicUsize::new(0),
             synth_texts: Mutex::new(Vec::new()),
+            synth_requests: Mutex::new(Vec::new()),
             silent_first_attempt: true,
         };
         let snap1 = orch
@@ -1272,6 +1420,16 @@ mod tests {
         assert_eq!(snap_retake.cards[0].takes.len(), 2);
         assert_eq!(snap_retake.cards[0].selected_take_id.as_deref(), Some("take-02"));
 
+        // Delete take-02 -> removes audio file from disk and falls back to take-01
+        let take2_wav = proj_dir.join(&snap_retake.cards[0].takes[1].audio_file);
+        assert!(take2_wav.exists());
+        let snap_after_del = orch
+            .delete_take(&proj_dir, "seg-001", "take-02", &pron)
+            .unwrap();
+        assert_eq!(snap_after_del.cards[0].takes.len(), 1);
+        assert_eq!(snap_after_del.cards[0].selected_take_id.as_deref(), Some("take-01"));
+        assert!(!take2_wav.exists());
+
         // Export master.wav + captions.srt (preserving display text 5.20 / 30%!)
         let exported = orch
             .export_project(&proj_dir, StemExportMode::PerSegment, None, &pron)
@@ -1301,5 +1459,112 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(frozen.source, VoiceSource::Cloned { .. }));
+    }
+
+    #[tokio::test]
+    async fn qwen3_cloning_speed_stretches_master_reference_and_caches_it() {
+        let dir = tempdir().unwrap();
+        let paths = TakeOnePaths::isolated(dir.path());
+        paths.ensure_directories().unwrap();
+
+        // Create a 1.0s 440Hz master WAV for cloning
+        let sr = 24_000u32;
+        let master_samples: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.3 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let src_master = dir.path().join("master.wav");
+        AudioProcessor::write_mono_pcm16(&master_samples, sr, &src_master).unwrap();
+
+        let voice_store = VoiceBankStore::new(paths.clone());
+        let cloned = voice_store
+            .add_cloned(
+                "dafeiyu".into(),
+                "大肥鱼".into(),
+                &src_master,
+                "今天天气真不错，我们一起来测试一下。".into(),
+                None,
+            )
+            .unwrap();
+        let orig_ref = voice_store.resolve_reference_audio(&cloned).unwrap();
+
+        let project_store = ProjectStore::new(paths.clone());
+        let (_cfg, proj_dir) = project_store
+            .create_project(
+                "语速测试",
+                &cloned.id,
+                Some("原速测试这一句。\n\n加速测试第一句。[语速 1.25]\n\n加速测试第二句。[语速 1.25]"),
+                None,
+            )
+            .unwrap();
+
+        let orch = ProjectOrchestrator::new(paths.clone());
+        let models = ResolvedModelSet {
+            base_tts: Some(ResolvedModel::new("qwen3_tts_base", "qwen3_tts")),
+            custom_voice_tts: None,
+            voice_design_tts: None,
+            asr: None,
+            aligner: None,
+        };
+        let fake = FakeInference {
+            synth_calls: AtomicUsize::new(0),
+            synth_texts: Mutex::new(Vec::new()),
+            synth_requests: Mutex::new(Vec::new()),
+            silent_first_attempt: false,
+        };
+
+        let snap = orch
+            .render_project(
+                &proj_dir,
+                &fake,
+                &models,
+                &PronunciationConfig::default(),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap.ready_count, 3);
+
+        let reqs = fake.synth_requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].family, "qwen3_tts");
+        assert_eq!(reqs[1].family, "qwen3_tts");
+
+        let ref0 = match &reqs[0].voice_mode {
+            TtsVoiceMode::CloneIcl {
+                reference_audio_path,
+                ..
+            } => reference_audio_path.clone(),
+            other => panic!("expected CloneIcl, got {:?}", other),
+        };
+        let ref1 = match &reqs[1].voice_mode {
+            TtsVoiceMode::CloneIcl {
+                reference_audio_path,
+                ..
+            } => reference_audio_path.clone(),
+            other => panic!("expected CloneIcl, got {:?}", other),
+        };
+        let ref2 = match &reqs[2].voice_mode {
+            TtsVoiceMode::CloneIcl {
+                reference_audio_path,
+                ..
+            } => reference_audio_path.clone(),
+            other => panic!("expected CloneIcl, got {:?}", other),
+        };
+
+        // 1.0x uses the original master directly; 1.25x uses a cached pitch-preserving stretched ref
+        assert_eq!(ref0, orig_ref);
+        assert_ne!(ref1, orig_ref);
+        assert!(ref1.to_string_lossy().contains("stretched-refs"));
+        assert!(ref1.to_string_lossy().contains("x125"));
+        assert_eq!(ref1, ref2, "second 1.25x segment must hit stretched-ref cache");
+
+        // Stretched master duration should be ~800ms (1000ms / 1.25)
+        let stretched_stats = AudioProcessor::analyze_wav(&ref1).unwrap();
+        assert!(
+            (stretched_stats.duration_ms as i64 - 800).abs() <= 60,
+            "expected ~800ms stretched ref, got {}ms",
+            stretched_stats.duration_ms
+        );
     }
 }

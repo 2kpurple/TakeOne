@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(s0.section_title.as_deref(), Some("开场"));
         assert_eq!(s0.speaker.as_deref(), Some("主持人"));
         assert_eq!(s0.display_text, "欢迎实测 5.20 版本。");
-        assert_eq!(s0.resolved_tts_text, "欢迎实测 五点二零 版本。");
+        assert_eq!(s0.resolved_tts_text, "欢迎实测五点二零版本。");
         assert_eq!(s0.directives.pause_after_ms, Some(400));
         assert_eq!(s0.directives.speed, Some(1.08));
         assert_eq!(s0.directives.emotion.as_deref(), Some("沉稳"));

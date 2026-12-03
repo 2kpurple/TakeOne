@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::domain::{CoreError, CoreResult, MasteringConfig, StemExportMode};
 
@@ -356,6 +357,137 @@ impl AudioProcessor {
             timings,
         })
     }
+
+    /// Pitch-preserving time-stretch (`加速不变调` / `减速不变调`) to simulate speaking rate
+    /// on TTS models like Qwen3-TTS that do not natively support a `speed` request parameter.
+    /// Uses `ffmpeg`'s WSOLA `atempo` filter when available, and falls back to pure-Rust WSOLA.
+    pub fn time_stretch_pitch_preserving(
+        input_wav: &Path,
+        output_wav: &Path,
+        speed: f64,
+    ) -> CoreResult<PathBuf> {
+        let clamped = speed.clamp(0.5, 2.0);
+        if (clamped - 1.0).abs() <= 0.01 {
+            if input_wav != output_wav {
+                if let Some(parent) = output_wav.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(input_wav, output_wav)?;
+            }
+            return Ok(output_wav.to_path_buf());
+        }
+
+        if let Some(parent) = output_wav.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let tmp_wav = output_wav.with_extension(format!("tmp-{}.wav", uuid::Uuid::new_v4().simple()));
+        if Self::try_ffmpeg_atempo(input_wav, &tmp_wav, clamped) {
+            fs::rename(&tmp_wav, output_wav)?;
+            return Ok(output_wav.to_path_buf());
+        }
+        let _ = fs::remove_file(&tmp_wav);
+
+        // Pure-Rust WSOLA fallback (works identically on macOS and Windows with zero external binaries)
+        let (samples, sr) = Self::read_mono_f32(input_wav)?;
+        let stretched = Self::wsola_time_stretch(&samples, sr, clamped);
+        Self::write_mono_pcm16(&stretched, sr, output_wav)?;
+        Ok(output_wav.to_path_buf())
+    }
+
+    fn try_ffmpeg_atempo(input_wav: &Path, output_wav: &Path, speed: f64) -> bool {
+        let candidates = [
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "ffmpeg",
+        ];
+        let filter = format!("atempo={:.4}", speed);
+        for bin in candidates {
+            let status = Command::new(bin)
+                .args(["-y", "-i"])
+                .arg(input_wav)
+                .args(["-filter:a", &filter, "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le"])
+                .arg(output_wav)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if let Ok(st) = status {
+                if st.success() && output_wav.exists() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Waveform Similarity Overlap-Add (WSOLA) pitch-preserving time-stretch.
+    pub fn wsola_time_stretch(samples: &[f32], sample_rate: u32, speed: f64) -> Vec<f32> {
+        let clamped = speed.clamp(0.5, 2.0);
+        if samples.is_empty() || (clamped - 1.0).abs() <= 0.01 {
+            return samples.to_vec();
+        }
+        let win_len = ((sample_rate as f64 * 0.032).round() as usize).max(128) & !1;
+        let half = win_len / 2;
+        if samples.len() <= win_len * 2 {
+            return samples.to_vec();
+        }
+        let search = ((sample_rate as f64 * 0.012).round() as usize).max(32);
+
+        // Hann window
+        let window: Vec<f32> = (0..win_len)
+            .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / win_len as f32).cos()))
+            .collect();
+
+        let out_len = ((samples.len() as f64 / clamped).round() as usize).max(win_len);
+        let mut out = vec![0.0f32; out_len + win_len];
+        let mut norm = vec![0.0f32; out_len + win_len];
+
+        let mut in_pos: f64 = 0.0;
+        let mut out_pos: usize = 0;
+        let mut prev_nat_end: usize = half;
+
+        while out_pos < out_len && (in_pos as usize) + win_len <= samples.len() {
+            let nominal = in_pos.round() as usize;
+            let best_offset = if out_pos == 0 {
+                nominal
+            } else {
+                let lo = nominal.saturating_sub(search);
+                let hi = (nominal + search).min(samples.len().saturating_sub(win_len));
+                let ref_start = prev_nat_end.min(samples.len().saturating_sub(half));
+                let mut best_pos = nominal.min(hi);
+                let mut best_corr = f32::NEG_INFINITY;
+                for cand in lo..=hi {
+                    let mut dot = 0.0f32;
+                    for j in (0..half).step_by(2) {
+                        dot += samples[ref_start + j] * samples[cand + j];
+                    }
+                    if dot > best_corr {
+                        best_corr = dot;
+                        best_pos = cand;
+                    }
+                }
+                best_pos
+            };
+
+            for j in 0..win_len {
+                let w = window[j];
+                out[out_pos + j] += samples[best_offset + j] * w;
+                norm[out_pos + j] += w;
+            }
+            prev_nat_end = best_offset + half;
+            out_pos += half;
+            in_pos += half as f64 * clamped;
+        }
+
+        out.truncate(out_len);
+        norm.truncate(out_len);
+        for (y, n) in out.iter_mut().zip(norm.iter()) {
+            if *n > 1e-4 {
+                *y = (*y / *n).clamp(-1.0, 1.0);
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -405,5 +537,37 @@ mod tests {
         assert_eq!(res.stem_paths.len(), 1);
         assert!(res.timings[0].head_trim_ms >= 240);
         assert!(res.total_duration_ms < 700);
+    }
+
+    #[test]
+    fn time_stretch_preserves_pitch_and_scales_duration() {
+        let dir = tempdir().unwrap();
+        let sr = 24_000u32;
+        // 1.0s pure 300Hz sine tone
+        let samples: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        // Test pure-Rust WSOLA directly
+        let wsola_fast = AudioProcessor::wsola_time_stretch(&samples, sr, 1.25);
+        let dur_ratio = wsola_fast.len() as f64 / samples.len() as f64;
+        assert!((dur_ratio - 0.8).abs() < 0.05);
+
+        // Estimate fundamental frequency via zero-crossing rate on middle 400ms
+        let mid = &wsola_fast[(wsola_fast.len() / 4)..(wsola_fast.len() * 3 / 4)];
+        let crossings = mid
+            .windows(2)
+            .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
+            .count();
+        let est_hz = crossings as f64 / (mid.len() as f64 / sr as f64);
+        assert!((est_hz - 300.0).abs() < 15.0, "expected ~300Hz, got {:.1}Hz", est_hz);
+
+        // Test file-level API (uses ffmpeg atempo if installed, else WSOLA)
+        let in_wav = dir.path().join("in.wav");
+        let out_wav = dir.path().join("out-125.wav");
+        AudioProcessor::write_mono_pcm16(&samples, sr, &in_wav).unwrap();
+        AudioProcessor::time_stretch_pitch_preserving(&in_wav, &out_wav, 1.25).unwrap();
+        let stats = AudioProcessor::analyze_wav(&out_wav).unwrap();
+        assert!(stats.duration_ms >= 750 && stats.duration_ms <= 850);
     }
 }

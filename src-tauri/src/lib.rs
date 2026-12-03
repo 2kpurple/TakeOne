@@ -8,14 +8,15 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 
 use takeone_core::domain::{
-    CustomVoiceId, EngineStatus, MasteringConfig, ModelDownloadMirror, PronunciationAnalysis,
-    PronunciationAutoRules, PronunciationEntry, PronunciationNormalizer, PronunciationSpan,
-    SegmentDirectives, StemExportMode, TakeOneSettings, VoiceProfile,
+    CustomVoiceId, EngineStatus, MasteringConfig, ModelDownloadMirror, ModelFamilyParams,
+    PronunciationAnalysis, PronunciationAutoRules, PronunciationEntry, PronunciationNormalizer,
+    PronunciationSpan, SegmentDirectives, StemExportMode, TakeOneSettings, VoiceProfile,
 };
-use takeone_core::engine::{EngineLaunchConfig, LocalAudioEngine};
+use takeone_core::engine::{AsrRequest, AudioInferenceClient, EngineLaunchConfig, LocalAudioEngine};
 use takeone_core::store::{
-    ExportResult, ModelInventoryEntry, ModelStore, ProjectOrchestrator, ProjectStore,
-    ProjectSummary, TakeOnePaths, VoiceAuditionResult, VoiceBankStore, WorkbenchSnapshot,
+    AudioImportInspection, ExportResult, ModelFamilySpec, ModelInventoryEntry, ModelStore,
+    ProjectOrchestrator, ProjectStore, ProjectSummary, TakeOnePaths, VoiceAuditionResult,
+    VoiceBankStore, WorkbenchSnapshot,
 };
 
 struct AppRuntime {
@@ -32,9 +33,17 @@ struct BootstrapPayload {
     settings: TakeOneSettings,
     engine_status: EngineStatus,
     models: Vec<ModelInventoryEntry>,
+    model_families: Vec<ModelFamilySpec>,
     models_directory: String,
     is_custom_models_directory: bool,
     platform: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelParamsUpdateResult {
+    settings: TakeOneSettings,
+    requires_engine_restart: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,14 +59,17 @@ fn map_err(err: impl std::fmt::Display) -> String {
 }
 
 async fn configure_engine_for_paths(paths: &TakeOnePaths, engine: &LocalAudioEngine) {
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
     let model_store = ModelStore::new(paths.clone());
     let launch_cfg = EngineLaunchConfig {
         engine_directory: paths.engine_directory.clone(),
         runtime_directory: paths.runtime_directory.clone(),
         models: model_store.configured_server_models(),
+        model_params: settings.model_params,
         max_loaded_models: 1,
         idle_unload_ms: 180_000,
-        min_free_memory_mb: 2048,
+        // Keep 0 (audiocpp_server default) so macOS reclaimable file cache does not trigger false 503 insufficient_memory
+        min_free_memory_mb: 0,
         busy_timeout_ms: 300_000,
     };
     engine.configure(launch_cfg).await;
@@ -79,6 +91,7 @@ async fn get_bootstrap_state(state: State<'_, AppRuntime>) -> Result<BootstrapPa
         .map_err(map_err)?;
     let voices = voice_store.list().map_err(map_err)?;
     let models = model_store.scan_inventory();
+    let model_families = model_store.scan_family_specs();
     let engine_status = state.engine.refresh_status().await;
 
     Ok(BootstrapPayload {
@@ -87,6 +100,7 @@ async fn get_bootstrap_state(state: State<'_, AppRuntime>) -> Result<BootstrapPa
         settings,
         engine_status,
         models,
+        model_families,
         models_directory: paths.models_directory.to_string_lossy().into_owned(),
         is_custom_models_directory: paths.is_custom_models_directory(),
         platform: std::env::consts::OS.to_string(),
@@ -284,6 +298,22 @@ async fn select_take(
 }
 
 #[tauri::command]
+async fn delete_take(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    segment_id: String,
+    take_id: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.lock().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let dir = store.resolve_project_dir(&project_id).map_err(map_err)?;
+    let orch = ProjectOrchestrator::new(paths);
+    orch.delete_take(&dir, &segment_id, &take_id, &settings.pronunciation)
+        .map_err(map_err)
+}
+
+#[tauri::command]
 async fn apply_inline_override(
     state: State<'_, AppRuntime>,
     project_id: String,
@@ -381,11 +411,96 @@ async fn add_cloned_voice(
     display_name: String,
     source_audio_path: String,
     reference_text: String,
+    trim_start_ms: Option<i32>,
+    trim_end_ms: Option<i32>,
 ) -> Result<VoiceProfile, String> {
     let paths = state.paths.lock().await.clone();
     VoiceBankStore::new(paths)
-        .add_cloned(id, display_name, Path::new(&source_audio_path), reference_text, None)
+        .add_cloned_trimmed(
+            id,
+            display_name,
+            Path::new(&source_audio_path),
+            reference_text,
+            None,
+            trim_start_ms,
+            trim_end_ms,
+        )
         .map_err(map_err)
+}
+
+#[tauri::command]
+async fn inspect_audio_file(
+    state: State<'_, AppRuntime>,
+    audio_path: String,
+) -> Result<AudioImportInspection, String> {
+    let paths = state.paths.lock().await.clone();
+    VoiceBankStore::new(paths)
+        .inspect_import_audio(Path::new(&audio_path))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn inspect_voice_reference(
+    state: State<'_, AppRuntime>,
+    voice_id: String,
+) -> Result<AudioImportInspection, String> {
+    let paths = state.paths.lock().await.clone();
+    let store = VoiceBankStore::new(paths);
+    let voice = store.get(&voice_id).map_err(map_err)?;
+    let ref_path = store
+        .resolve_reference_audio(&voice)
+        .ok_or_else(|| format!("音色 {} 没有参考母带音频", voice_id))?;
+    if !ref_path.exists() {
+        return Err(format!("参考母带文件不存在: {}", ref_path.display()));
+    }
+    let analysis = takeone_core::store::AudioProcessor::analyze_wav(&ref_path).map_err(map_err)?;
+    let peaks = takeone_core::store::AudioProcessor::extract_waveform_peaks(&ref_path, 72)
+        .map_err(map_err)?;
+    Ok(AudioImportInspection {
+        normalized_wav_path: ref_path.to_string_lossy().into_owned(),
+        duration_ms: analysis.duration_ms,
+        sample_rate: analysis.sample_rate,
+        waveform_peaks: peaks,
+    })
+}
+
+#[tauri::command]
+async fn transcribe_audio_file(
+    state: State<'_, AppRuntime>,
+    audio_path: String,
+    trim_start_ms: Option<i32>,
+    trim_end_ms: Option<i32>,
+) -> Result<String, String> {
+    let paths = state.paths.lock().await.clone();
+    configure_engine_for_paths(&paths, &state.engine).await;
+    let models = ModelStore::new(paths.clone()).resolve_installed_models();
+    let asr_model = models
+        .asr
+        .ok_or_else(|| "尚未安装 Qwen3-ASR 离线语音识别模型，请先在设置中下载".to_string())?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_wav = paths.runtime_directory.join(format!("asr-ref-{}.wav", stamp));
+    VoiceBankStore::normalize_to_wav(
+        Path::new(&audio_path),
+        &tmp_wav,
+        16_000,
+        trim_start_ms,
+        trim_end_ms,
+    )
+    .map_err(map_err)?;
+
+    let req = AsrRequest {
+        model_id: asr_model.id,
+        audio_path: tmp_wav.clone(),
+        language: Some("zh".to_string()),
+        with_timestamps: false,
+    };
+    let result = state.engine.transcribe(&req).await;
+    let _ = fs::remove_file(&tmp_wav);
+    result.map(|r| r.text.trim().to_string()).map_err(map_err)
 }
 
 #[tauri::command]
@@ -586,6 +701,62 @@ async fn stop_engine(state: State<'_, AppRuntime>) -> Result<EngineStatus, Strin
 }
 
 #[tauri::command]
+async fn restart_engine(state: State<'_, AppRuntime>) -> Result<EngineStatus, String> {
+    let paths = state.paths.lock().await.clone();
+    state.engine.stop().await;
+    configure_engine_for_paths(&paths, &state.engine).await;
+    state.engine.ensure_started().await.map_err(map_err)?;
+    Ok(state.engine.refresh_status().await)
+}
+
+#[tauri::command]
+async fn update_model_family_params(
+    state: State<'_, AppRuntime>,
+    family: String,
+    params: ModelFamilyParams,
+) -> Result<ModelParamsUpdateResult, String> {
+    let paths = state.paths.lock().await.clone();
+    let mut settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let prev_session = settings.effective_family_params(&family).session_options;
+    settings.model_params.insert(family.clone(), params);
+    let next_session = settings.effective_family_params(&family).session_options;
+    TakeOnePaths::save_settings(&settings, &paths.settings_file).map_err(map_err)?;
+
+    configure_engine_for_paths(&paths, &state.engine).await;
+    let status = state.engine.refresh_status().await;
+    let requires_engine_restart =
+        prev_session != next_session && matches!(status, EngineStatus::Ready { .. });
+
+    Ok(ModelParamsUpdateResult {
+        settings,
+        requires_engine_restart,
+    })
+}
+
+#[tauri::command]
+async fn reset_model_family_params(
+    state: State<'_, AppRuntime>,
+    family: String,
+) -> Result<ModelParamsUpdateResult, String> {
+    let paths = state.paths.lock().await.clone();
+    let mut settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let prev_session = settings.effective_family_params(&family).session_options;
+    settings.model_params.remove(&family);
+    let next_session = settings.effective_family_params(&family).session_options;
+    TakeOnePaths::save_settings(&settings, &paths.settings_file).map_err(map_err)?;
+
+    configure_engine_for_paths(&paths, &state.engine).await;
+    let status = state.engine.refresh_status().await;
+    let requires_engine_restart =
+        prev_session != next_session && matches!(status, EngineStatus::Ready { .. });
+
+    Ok(ModelParamsUpdateResult {
+        settings,
+        requires_engine_restart,
+    })
+}
+
+#[tauri::command]
 async fn download_model(
     app: AppHandle,
     state: State<'_, AppRuntime>,
@@ -617,6 +788,25 @@ async fn download_model(
         .await
         .map_err(map_err)?;
 
+    Ok(model_store.scan_inventory())
+}
+
+#[tauri::command]
+async fn delete_model(
+    state: State<'_, AppRuntime>,
+    family: String,
+    package_id: String,
+) -> Result<Vec<ModelInventoryEntry>, String> {
+    let paths = state.paths.lock().await.clone();
+    let model_store = ModelStore::new(paths.clone());
+    let inventory = model_store.scan_inventory();
+    let entry = inventory
+        .into_iter()
+        .find(|e| e.family == family && e.package_id == package_id)
+        .ok_or_else(|| format!("未找到模型包 {}/{}", family, package_id))?;
+
+    model_store.delete_model(&entry).map_err(map_err)?;
+    configure_engine_for_paths(&paths, &state.engine).await;
     Ok(model_store.scan_inventory())
 }
 
@@ -703,12 +893,16 @@ pub fn run() {
             delete_segment,
             assign_speaker,
             select_take,
+            delete_take,
             apply_inline_override,
             remove_inline_override,
             render_project,
             export_project,
             add_preset_voice,
             add_cloned_voice,
+            inspect_audio_file,
+            inspect_voice_reference,
+            transcribe_audio_file,
             add_designed_voice,
             freeze_designed_voice,
             delete_voice,
@@ -723,7 +917,11 @@ pub fn run() {
             refresh_engine_status,
             unload_all_models,
             stop_engine,
+            restart_engine,
+            update_model_family_params,
+            reset_model_family_params,
             download_model,
+            delete_model,
             read_audio_data_url,
             reveal_path,
         ])

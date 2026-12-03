@@ -218,7 +218,8 @@ impl PronunciationNormalizer {
         }
 
         let display_text = spans.iter().map(|s| s.display.as_str()).collect::<String>();
-        let spoken_text = spans.iter().map(|s| s.spoken.as_str()).collect::<String>();
+        let raw_spoken = spans.iter().map(|s| s.spoken.as_str()).collect::<String>();
+        let spoken_text = collapse_cjk_spaces(&raw_spoken);
 
         PronunciationAnalysis {
             spans,
@@ -499,6 +500,43 @@ fn format_percentage_cn(raw: &str) -> String {
     format!("百分之{}", num_cn)
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF
+    )
+}
+
+/// Removes stray ASCII spaces between two CJK characters in TTS spoken text
+/// (e.g. `本地 五点二零 版本` -> `本地五点二零版本`) so Chinese prosody and voice cloning stay stable.
+fn collapse_cjk_spaces(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ' ' {
+            let mut j = i;
+            while j < chars.len() && chars[j] == ' ' {
+                j += 1;
+            }
+            let prev_cjk = i > 0 && is_cjk_char(chars[i - 1]);
+            let next_cjk = j < chars.len() && is_cjk_char(chars[j]);
+            if prev_cjk && next_cjk {
+                i = j;
+                continue;
+            }
+            for k in i..j {
+                out.push(chars[k]);
+            }
+            i = j;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn format_version_cn(raw: &str) -> String {
     let trimmed = raw.trim_start_matches(|c| c == 'v' || c == 'V');
     let parts: Vec<String> = trimmed
@@ -532,7 +570,7 @@ mod tests {
         );
         assert_eq!(
             analysis.spoken_text,
-            "二零二六 年实测 五点二零 版本 千问三，v 二点五点一 速度提升 百分之三十，参考值 三点一四。"
+            "二零二六年实测五点二零版本千问三，v 二点五点一速度提升百分之三十，参考值三点一四。"
         );
         assert_eq!(analysis.annotations().len(), 6);
     }

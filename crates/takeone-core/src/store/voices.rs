@@ -1,11 +1,24 @@
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::domain::{
     CoreError, CoreResult, CustomVoiceId, VoiceProfile, VoiceScope, VoiceSource,
 };
+use crate::store::audio::AudioProcessor;
 use crate::store::paths::{atomic_write_json, TakeOnePaths};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioImportInspection {
+    pub normalized_wav_path: String,
+    pub duration_ms: i32,
+    pub sample_rate: u32,
+    pub waveform_peaks: Vec<f32>,
+}
 
 #[derive(Debug, Clone)]
 pub struct VoiceBankStore {
@@ -64,6 +77,131 @@ impl VoiceBankStore {
         }
     }
 
+    /// Normalizes any supported audio file (WAV / M4A / MP3 / FLAC / AIFF / MP4) to a clean mono PCM16 WAV,
+    /// applying optional millisecond trim bounds `[trim_start_ms, trim_end_ms]`.
+    pub fn normalize_to_wav(
+        source_audio_path: &Path,
+        dest_wav_path: &Path,
+        target_sample_rate: u32,
+        trim_start_ms: Option<i32>,
+        trim_end_ms: Option<i32>,
+    ) -> CoreResult<PathBuf> {
+        if !source_audio_path.exists() {
+            return Err(CoreError::FileNotFound(
+                source_audio_path.display().to_string(),
+            ));
+        }
+
+        let ext = source_audio_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        let (raw_samples, raw_sr) = if ext == "wav" {
+            AudioProcessor::read_mono_f32(source_audio_path)?
+        } else {
+            let tmp_decoded = std::env::temp_dir().join(format!(
+                "takeone-decode-{}.wav",
+                uuid::Uuid::new_v4().simple()
+            ));
+            Self::transcode_external_to_wav(source_audio_path, &tmp_decoded, target_sample_rate)?;
+            let decoded = AudioProcessor::read_mono_f32(&tmp_decoded);
+            let _ = fs::remove_file(&tmp_decoded);
+            decoded?
+        };
+
+        if raw_samples.is_empty() {
+            return Err(CoreError::Audio("导入的音频文件为空，没有有效采样".into()));
+        }
+
+        let resampled = AudioProcessor::resample_linear(&raw_samples, raw_sr, target_sample_rate);
+        let total_frames = resampled.len();
+
+        let start_frame = trim_start_ms
+            .map(|ms| ((ms.max(0) as f64 / 1000.0) * target_sample_rate as f64).round() as usize)
+            .unwrap_or(0)
+            .min(total_frames.saturating_sub(1));
+
+        let end_frame = trim_end_ms
+            .map(|ms| ((ms.max(0) as f64 / 1000.0) * target_sample_rate as f64).round() as usize)
+            .unwrap_or(total_frames)
+            .min(total_frames);
+
+        if end_frame <= start_frame {
+            return Err(CoreError::Audio("截取区间无效：结束时间必须大于起始时间".into()));
+        }
+
+        let slice = &resampled[start_frame..end_frame];
+        AudioProcessor::write_mono_pcm16(slice, target_sample_rate, dest_wav_path)?;
+        Ok(dest_wav_path.to_path_buf())
+    }
+
+    fn transcode_external_to_wav(
+        source: &Path,
+        dest_wav: &Path,
+        sample_rate: u32,
+    ) -> CoreResult<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let format_arg = format!("LEI16@{}", sample_rate);
+            let status = Command::new("/usr/bin/afconvert")
+                .args(["-f", "WAVE", "-d", &format_arg, "-c", "1"])
+                .arg(source)
+                .arg(dest_wav)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if let Ok(st) = status {
+                if st.success() && dest_wav.exists() {
+                    return Ok(());
+                }
+            }
+        }
+
+        let sr_str = sample_rate.to_string();
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-i"])
+            .arg(source)
+            .args(["-ac", "1", "-ar", &sr_str, "-c:a", "pcm_s16le"])
+            .arg(dest_wav)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        match status {
+            Ok(st) if st.success() && dest_wav.exists() => Ok(()),
+            _ => Err(CoreError::Audio(format!(
+                "无法解码音频格式 ({})，请转换为 WAV / M4A / MP3 或确保已安装 ffmpeg",
+                source.display()
+            ))),
+        }
+    }
+
+    pub fn inspect_import_audio(&self, source_audio_path: &Path) -> CoreResult<AudioImportInspection> {
+        let preview_dir = self.paths.runtime_directory.join("import-previews");
+        fs::create_dir_all(&preview_dir)?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(source_audio_path.to_string_lossy().as_bytes());
+        if let Ok(meta) = fs::metadata(source_audio_path) {
+            hasher.update(meta.len().to_le_bytes());
+        }
+        let hash = hex::encode(hasher.finalize());
+        let preview_wav = preview_dir.join(format!("{}.wav", &hash[..16]));
+
+        Self::normalize_to_wav(source_audio_path, &preview_wav, 24_000, None, None)?;
+        let analysis = AudioProcessor::analyze_wav(&preview_wav)?;
+        let peaks = AudioProcessor::extract_waveform_peaks(&preview_wav, 72)?;
+
+        Ok(AudioImportInspection {
+            normalized_wav_path: preview_wav.to_string_lossy().into_owned(),
+            duration_ms: analysis.duration_ms,
+            sample_rate: analysis.sample_rate,
+            waveform_peaks: peaks,
+        })
+    }
+
     pub fn add_preset(
         &self,
         id: String,
@@ -105,6 +243,28 @@ impl VoiceBankStore {
         reference_text: String,
         frozen_from_design: Option<String>,
     ) -> CoreResult<VoiceProfile> {
+        self.add_cloned_trimmed(
+            id,
+            display_name,
+            source_audio_path,
+            reference_text,
+            frozen_from_design,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_cloned_trimmed(
+        &self,
+        id: String,
+        display_name: String,
+        source_audio_path: &Path,
+        reference_text: String,
+        frozen_from_design: Option<String>,
+        trim_start_ms: Option<i32>,
+        trim_end_ms: Option<i32>,
+    ) -> CoreResult<VoiceProfile> {
         if !source_audio_path.exists() {
             return Err(CoreError::FileNotFound(
                 source_audio_path.display().to_string(),
@@ -116,13 +276,15 @@ impl VoiceBankStore {
         }
 
         fs::create_dir_all(self.refs_dir())?;
-        let ext = source_audio_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("wav");
-        let rel_path = format!("refs/{}.{}", id, ext);
+        let rel_path = format!("refs/{}.wav", id);
         let dest_path = self.paths.voices_directory.join(&rel_path);
-        fs::copy(source_audio_path, &dest_path)?;
+        Self::normalize_to_wav(
+            source_audio_path,
+            &dest_path,
+            24_000,
+            trim_start_ms,
+            trim_end_ms,
+        )?;
 
         let now = Utc::now();
         let profile = VoiceProfile {
@@ -206,5 +368,51 @@ impl VoiceBankStore {
         }
         self.save_all(&voices)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_master_wav_with_trim_and_normalizes_to_24k_mono() {
+        let root = std::env::temp_dir().join(format!("takeone-voice-import-{}", uuid::Uuid::new_v4()));
+        let paths = TakeOnePaths::isolated(&root);
+        paths.ensure_directories().unwrap();
+
+        // Write a 4.0s 16kHz test master WAV
+        let master_path = root.join("master.wav");
+        let sr = 16_000u32;
+        let samples: Vec<f32> = (0..(sr * 4))
+            .map(|i| (2.0 * std::f32::consts::PI * 330.0 * (i as f32 / sr as f32)).sin() * 0.4)
+            .collect();
+        AudioProcessor::write_mono_pcm16(&samples, sr, &master_path).unwrap();
+
+        let store = VoiceBankStore::new(paths.clone());
+        let inspection = store.inspect_import_audio(&master_path).unwrap();
+        assert!((inspection.duration_ms - 4000).abs() <= 40);
+        assert_eq!(inspection.sample_rate, 24_000);
+        assert_eq!(inspection.waveform_peaks.len(), 72);
+
+        let voice = store
+            .add_cloned_trimmed(
+                "host-master".into(),
+                "主理人母带".into(),
+                &master_path,
+                "欢迎来到今天的节目".into(),
+                None,
+                Some(500),
+                Some(2500),
+            )
+            .unwrap();
+        assert_eq!(voice.id, "host-master");
+        let ref_wav = store.resolve_reference_audio(&voice).unwrap();
+        assert!(ref_wav.exists());
+        let ref_stats = AudioProcessor::analyze_wav(&ref_wav).unwrap();
+        assert_eq!(ref_stats.sample_rate, 24_000);
+        assert!((ref_stats.duration_ms - 2000).abs() <= 40);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

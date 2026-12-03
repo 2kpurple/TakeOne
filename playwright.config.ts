@@ -5,7 +5,7 @@ const staticDistURL = process.env.TAKEONE_E2E_URL;
 
 export default defineConfig({
   testDir: "./e2e",
-  outputDir: "/tmp/takeone-pw-results",
+  outputDir: "./tmp/pw-results",
   fullyParallel: false,
   retries: 0,
   reporter: [["list"]],

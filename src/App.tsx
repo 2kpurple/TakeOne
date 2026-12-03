@@ -160,7 +160,7 @@ export function App() {
     [selectedProjectId, refreshProjectsList],
   );
 
-  // Global desktop shortcuts: ⌘, (settings), ⌘⇧L (dark/light), ⌥⌘I (inspector), ⌘N (new project), ⌘R (incremental render)
+  // Global desktop shortcuts: ⌘, (settings), ⌘⇧L (dark/light), ⌥⌘I (inspector), ⌘N (new project), ⌘R (refresh), ⌘⇧R (incremental render)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -178,14 +178,17 @@ export function App() {
       } else if (e.key.toLowerCase() === "n") {
         e.preventDefault();
         setNewProjectOpen(true);
-      } else if (e.key.toLowerCase() === "r" && !e.shiftKey) {
+      } else if (e.key.toLowerCase() === "r" && e.shiftKey) {
         e.preventDefault();
         void handleRender(null, false);
+      } else if (e.key.toLowerCase() === "r" && !e.shiftKey) {
+        e.preventDefault();
+        void loadAll(selectedProjectId ?? undefined);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleToggleAppearance, handleRender]);
+  }, [handleToggleAppearance, handleRender, loadAll, selectedProjectId]);
 
   if (!bootstrap) {
     return (
@@ -263,6 +266,20 @@ export function App() {
                 await refreshProjectsList();
               });
             }}
+            onAddCloned={async (params) => {
+              const created = await runSafe(async () => {
+                const v = await backend.addClonedVoice(params);
+                await refreshProjectsList();
+                return v;
+              });
+              return created;
+            }}
+            onPickAudioFile={() => backend.pickAudioFile("选择用于克隆的人声母带音频")}
+            onInspectAudioFile={(audioPath) => backend.inspectAudioFile(audioPath)}
+            onInspectVoiceReference={(voiceId) => backend.inspectVoiceReference(voiceId)}
+            onTranscribeAudioFile={(audioPath, trimStartMs, trimEndMs) =>
+              backend.transcribeAudioFile(audioPath, trimStartMs, trimEndMs)
+            }
             onAddDesigned={async (params) => {
               await runSafe(async () => {
                 await backend.addDesignedVoice(params);
@@ -318,6 +335,13 @@ export function App() {
               setSnapshot(snap);
               await refreshProjectsList();
             }}
+            onDeleteTake={async (segmentId, takeId) => {
+              const snap = await runSafe(() => backend.deleteTake(snapshot.config.id, segmentId, takeId));
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+            }}
             onApplyInlineOverride={async (segmentId, span, newSpoken) => {
               const snap = await backend.applyInlineOverride(snapshot.config.id, segmentId, span, newSpoken);
               setSnapshot(snap);
@@ -356,6 +380,7 @@ export function App() {
           settings={bootstrap.settings}
           engineStatus={bootstrap.engineStatus}
           models={bootstrap.models}
+          modelFamilies={bootstrap.modelFamilies}
           modelsDirectory={bootstrap.modelsDirectory}
           accent={accent}
           appearance={appearance}
@@ -376,6 +401,27 @@ export function App() {
             const st = await backend.stopEngine();
             setBootstrap((prev) => (prev ? { ...prev, engineStatus: st } : prev));
           }}
+          onRestartEngine={async () => {
+            const st = await runSafe(() => backend.restartEngine());
+            if (st) {
+              setBootstrap((prev) => (prev ? { ...prev, engineStatus: st } : prev));
+            }
+            return Boolean(st);
+          }}
+          onUpdateModelFamilyParams={async (family, params) => {
+            const res = await runSafe(() => backend.updateModelFamilyParams(family, params));
+            if (res) {
+              setBootstrap((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+            }
+            return res;
+          }}
+          onResetModelFamilyParams={async (family) => {
+            const res = await runSafe(() => backend.resetModelFamilyParams(family));
+            if (res) {
+              setBootstrap((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+            }
+            return res;
+          }}
           onChangeMirror={async (mirror) => {
             const updated = await backend.setDownloadMirror(mirror);
             setBootstrap((prev) => (prev ? { ...prev, settings: updated } : prev));
@@ -387,6 +433,7 @@ export function App() {
             setBootstrap(next);
           }}
           onRevealModelsDir={() => void backend.revealPath(bootstrap.modelsDirectory)}
+          onRevealPath={(p) => void backend.revealPath(p)}
           onDownloadModel={async (family, packageId) => {
             setDownloadProgress((prev) => ({ ...prev, [packageId]: 1 }));
             try {
@@ -400,6 +447,12 @@ export function App() {
                 delete next[packageId];
                 return next;
               });
+            }
+          }}
+          onDeleteModel={async (family, packageId) => {
+            const models = await runSafe(() => backend.deleteModel(family, packageId));
+            if (models) {
+              setBootstrap((prev) => (prev ? { ...prev, models } : prev));
             }
           }}
           onUpdateRules={async (rules) => {
