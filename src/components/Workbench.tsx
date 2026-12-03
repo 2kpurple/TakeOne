@@ -365,9 +365,11 @@ export function Workbench({
       const rect = anchorRect ?? castPillRefs.current[speaker]?.getBoundingClientRect() ?? null;
       const popW = 324;
       const popH = 410;
-      const x = rect
-        ? Math.max(12, Math.min(window.innerWidth - popW - 12, rect.left))
-        : Math.max(12, Math.round((window.innerWidth - popW) / 2));
+      const rawX =
+        rect && rect.left + popW > window.innerWidth - 12
+          ? rect.right - popW
+          : rect?.left ?? Math.round((window.innerWidth - popW) / 2);
+      const x = Math.max(12, Math.min(window.innerWidth - popW - 12, rawX));
       const y = rect
         ? rect.bottom + 8 + popH > window.innerHeight
           ? Math.max(12, rect.top - popH - 8)
@@ -381,6 +383,7 @@ export function Workbench({
       setProjectRulesPopover(null);
       setSpeakerMenu(null);
       setPopoverState(null);
+      setSelectionMenu(null);
       setCastPopover({ speaker, x, y });
     },
     [snapshot.config.cast],
@@ -1738,7 +1741,7 @@ export function Workbench({
                       type="button"
                       className="btn-secondary"
                       style={{ padding: "5px 9px", fontSize: 11.5 }}
-                      onClick={() => openCastPopoverAt(selectedCard.speaker)}
+                      onClick={(e) => openCastPopoverAt(selectedCard.speaker, e.currentTarget.getBoundingClientRect())}
                       data-testid="inspector-open-cast-btn"
                     >
                       <SlidersHorizontal size={11.5} />

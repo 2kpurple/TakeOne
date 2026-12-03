@@ -28,15 +28,30 @@ test.describe("Multi-speaker voiceover control", () => {
     await expect(page.getByTestId("inspector-emotion-input")).toHaveCount(0);
     await expect(page.getByTestId("inspector-emotion-cloned-note")).toContainText("克隆音色不支持情绪提示词");
 
-    await page.getByTestId("inspector-open-cast-btn").click();
+    const openCastBtn = page.getByTestId("inspector-open-cast-btn");
+    const openBtnBox = await openCastBtn.boundingBox();
+    expect(openBtnBox).not.toBeNull();
+    await openCastBtn.click();
     const castPopover = page.getByTestId("cast-popover");
     await expect(castPopover).toBeVisible();
+    const inspectorPopoverBox = await castPopover.boundingBox();
+    expect(inspectorPopoverBox).not.toBeNull();
+    expect(
+      Math.abs(inspectorPopoverBox!.x + inspectorPopoverBox!.width - (openBtnBox!.x + openBtnBox!.width)),
+    ).toBeLessThanOrEqual(4);
+    expect(Math.abs(inspectorPopoverBox!.y - (openBtnBox!.y + openBtnBox!.height + 8))).toBeLessThanOrEqual(4);
     await expect(page.getByTestId("cast-instruct-input")).toHaveCount(0);
     await expect(page.getByTestId("cast-instruct-cloned-note")).toContainText("克隆音色不支持情绪提示词");
     await expect(page.getByTestId("cast-delete-btn")).toBeDisabled();
 
+    const guestPillBox = await guestPill.boundingBox();
+    expect(guestPillBox).not.toBeNull();
     await guestPill.click();
     await expect(castPopover).toHaveAttribute("data-speaker", "嘉宾");
+    const pillPopoverBox = await castPopover.boundingBox();
+    expect(pillPopoverBox).not.toBeNull();
+    expect(Math.abs(pillPopoverBox!.x - guestPillBox!.x)).toBeLessThanOrEqual(4);
+    expect(Math.abs(pillPopoverBox!.y - (guestPillBox!.y + guestPillBox!.height + 8))).toBeLessThanOrEqual(4);
     await expect(page.getByTestId("cast-delete-btn")).toBeDisabled();
     await expect(page.getByTestId("cast-instruct-input")).toBeVisible();
 
