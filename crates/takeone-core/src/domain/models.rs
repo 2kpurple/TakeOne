@@ -64,7 +64,17 @@ pub enum VoiceSource {
         reference_audio_file: String,
         #[serde(rename = "referenceText")]
         reference_text: String,
-        #[serde(rename = "frozenFromDesign", default)]
+        #[serde(
+            rename = "designInstruct",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        design_instruct: Option<String>,
+        #[serde(
+            rename = "frozenFromDesign",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
         frozen_from_design: Option<String>,
     },
     Preset {
@@ -73,9 +83,6 @@ pub enum VoiceSource {
         #[serde(rename = "defaultInstruct", default)]
         default_instruct: Option<String>,
     },
-    Designed {
-        instruct: String,
-    },
 }
 
 impl VoiceSource {
@@ -83,7 +90,6 @@ impl VoiceSource {
         match self {
             Self::Cloned { .. } => Qwen3TtsVariant::Base,
             Self::Preset { .. } => Qwen3TtsVariant::CustomVoice,
-            Self::Designed { .. } => Qwen3TtsVariant::VoiceDesign,
         }
     }
 
@@ -104,14 +110,6 @@ impl VoiceSource {
                     .filter(|s| !s.is_empty())
                     .map(String::from)
             }),
-            Self::Designed { instruct } => {
-                let base = instruct.trim();
-                match clean_override {
-                    Some(extra) if !base.is_empty() => Some(format!("{}，{}", base, extra)),
-                    Some(extra) => Some(extra.to_string()),
-                    None => Some(base.to_string()),
-                }
-            }
         }
     }
 }

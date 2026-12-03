@@ -18,6 +18,15 @@ pub struct AudioImportInspection {
     pub waveform_peaks: Vec<f32>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ClonedVoiceOptions {
+    pub design_instruct: Option<String>,
+    pub frozen_from_design: Option<String>,
+    pub trim_start_ms: Option<i32>,
+    pub trim_end_ms: Option<i32>,
+    pub language: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct VoiceBankStore {
     paths: TakeOnePaths,
@@ -42,7 +51,23 @@ impl VoiceBankStore {
             return Ok(Vec::new());
         }
         let raw = fs::read_to_string(&path)?;
-        let voices: Vec<VoiceProfile> = serde_json::from_str(&raw)?;
+        let raw_entries: Vec<serde_json::Value> = serde_json::from_str(&raw)?;
+        let total = raw_entries.len();
+        let kept_entries: Vec<serde_json::Value> = raw_entries
+            .into_iter()
+            .filter(|entry| {
+                !entry
+                    .get("source")
+                    .and_then(|s| s.as_object())
+                    .is_some_and(|obj| obj.contains_key("designed"))
+            })
+            .collect();
+        let stripped = kept_entries.len() != total;
+        let voices: Vec<VoiceProfile> =
+            serde_json::from_value(serde_json::Value::Array(kept_entries))?;
+        if stripped {
+            self.save_all(&voices)?;
+        }
         Ok(voices)
     }
 
@@ -238,29 +263,7 @@ impl VoiceBankStore {
         display_name: String,
         source_audio_path: &Path,
         reference_text: String,
-        frozen_from_design: Option<String>,
-    ) -> CoreResult<VoiceProfile> {
-        self.add_cloned_trimmed(
-            id,
-            display_name,
-            source_audio_path,
-            reference_text,
-            frozen_from_design,
-            None,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_cloned_trimmed(
-        &self,
-        id: String,
-        display_name: String,
-        source_audio_path: &Path,
-        reference_text: String,
-        frozen_from_design: Option<String>,
-        trim_start_ms: Option<i32>,
-        trim_end_ms: Option<i32>,
+        options: ClonedVoiceOptions,
     ) -> CoreResult<VoiceProfile> {
         if !source_audio_path.exists() {
             return Err(CoreError::FileNotFound(
@@ -279,9 +282,23 @@ impl VoiceBankStore {
             source_audio_path,
             &dest_path,
             24_000,
-            trim_start_ms,
-            trim_end_ms,
+            options.trim_start_ms,
+            options.trim_end_ms,
         )?;
+
+        let design_instruct = options
+            .design_instruct
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let frozen_from_design = options
+            .frozen_from_design
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let language = options
+            .language
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some("zh".to_string()));
 
         let now = Utc::now();
         let profile = VoiceProfile {
@@ -290,10 +307,11 @@ impl VoiceBankStore {
             source: VoiceSource::Cloned {
                 reference_audio_file: rel_path,
                 reference_text: reference_text.trim().to_string(),
+                design_instruct,
                 frozen_from_design,
             },
             default_speed: 1.0,
-            language: Some("zh".to_string()),
+            language,
             notes: None,
             created_at: now,
             updated_at: now,
@@ -301,55 +319,6 @@ impl VoiceBankStore {
         voices.push(profile.clone());
         self.save_all(&voices)?;
         Ok(profile)
-    }
-
-    pub fn add_designed(
-        &self,
-        id: String,
-        display_name: String,
-        instruct: String,
-    ) -> CoreResult<VoiceProfile> {
-        let mut voices = self.list()?;
-        if voices.iter().any(|v| v.id == id) {
-            return Err(CoreError::VoiceAlreadyExists(id));
-        }
-        let now = Utc::now();
-        let profile = VoiceProfile {
-            id,
-            display_name: display_name.trim().to_string(),
-            source: VoiceSource::Designed {
-                instruct: instruct.trim().to_string(),
-            },
-            default_speed: 1.0,
-            language: Some("zh".to_string()),
-            notes: None,
-            created_at: now,
-            updated_at: now,
-        };
-        voices.push(profile.clone());
-        self.save_all(&voices)?;
-        Ok(profile)
-    }
-
-    pub fn freeze_designed(
-        &self,
-        source_id: &str,
-        new_id: String,
-        display_name: String,
-        sample_audio_path: &Path,
-        reference_text: String,
-    ) -> CoreResult<VoiceProfile> {
-        let source = self.get(source_id)?;
-        if !matches!(source.source, VoiceSource::Designed { .. }) {
-            return Err(CoreError::VoiceNotDesigned(source_id.to_string()));
-        }
-        self.add_cloned(
-            new_id,
-            display_name,
-            sample_audio_path,
-            reference_text,
-            Some(source.id),
-        )
     }
 
     pub fn delete(&self, id: &str) -> CoreResult<()> {
@@ -369,15 +338,15 @@ impl VoiceBankStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn imports_master_wav_with_trim_and_normalizes_to_24k_mono() {
-        let root = std::env::temp_dir().join(format!("takeone-voice-import-{}", uuid::Uuid::new_v4()));
-        let paths = TakeOnePaths::isolated(&root);
+        let dir = tempdir().unwrap();
+        let paths = TakeOnePaths::isolated(dir.path());
         paths.ensure_directories().unwrap();
 
-        // Write a 4.0s 16kHz test master WAV
-        let master_path = root.join("master.wav");
+        let master_path = dir.path().join("master.wav");
         let sr = 16_000u32;
         let samples: Vec<f32> = (0..(sr * 4))
             .map(|i| (2.0 * std::f32::consts::PI * 330.0 * (i as f32 / sr as f32)).sin() * 0.4)
@@ -391,23 +360,86 @@ mod tests {
         assert_eq!(inspection.waveform_peaks.len(), 72);
 
         let voice = store
-            .add_cloned_trimmed(
+            .add_cloned(
                 "host-master".into(),
                 "主理人母带".into(),
                 &master_path,
                 "欢迎来到今天的节目".into(),
-                None,
-                Some(500),
-                Some(2500),
+                ClonedVoiceOptions {
+                    trim_start_ms: Some(500),
+                    trim_end_ms: Some(2500),
+                    ..Default::default()
+                },
             )
             .unwrap();
         assert_eq!(voice.id, "host-master");
+        assert_eq!(voice.default_speed, 1.0);
         let ref_wav = store.resolve_reference_audio(&voice).unwrap();
         assert!(ref_wav.exists());
         let ref_stats = AudioProcessor::analyze_wav(&ref_wav).unwrap();
         assert_eq!(ref_stats.sample_rate, 24_000);
         assert!((ref_stats.duration_ms - 2000).abs() <= 40);
+    }
 
-        let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn list_auto_cleans_legacy_designed_entries_idempotently_and_rejects_corrupt_json() {
+        let dir = tempdir().unwrap();
+        let paths = TakeOnePaths::isolated(dir.path());
+        paths.ensure_directories().unwrap();
+
+        let store = VoiceBankStore::new(paths.clone());
+        let voices_path = paths.voices_directory.join("voices.json");
+        let now = "2026-01-01T00:00:00Z";
+        let legacy_json = serde_json::json!([
+            {
+                "id": "serena",
+                "displayName": "Serena",
+                "source": { "preset": { "voiceID": "serena" } },
+                "defaultSpeed": 1.0,
+                "language": "zh",
+                "createdAt": now,
+                "updatedAt": now
+            },
+            {
+                "id": "legacy-designed",
+                "displayName": "旧设计音色",
+                "source": { "designed": { "instruct": "沉稳低沉男声" } },
+                "defaultSpeed": 1.0,
+                "language": "zh",
+                "createdAt": now,
+                "updatedAt": now
+            },
+            {
+                "id": "host-cloned",
+                "displayName": "主理人",
+                "source": {
+                    "cloned": {
+                        "referenceAudioFile": "refs/host-cloned.wav",
+                        "referenceText": "大家好",
+                        "frozenFromDesign": "legacy-designed"
+                    }
+                },
+                "defaultSpeed": 1.0,
+                "language": "zh",
+                "createdAt": now,
+                "updatedAt": now
+            }
+        ]);
+        fs::write(&voices_path, serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+
+        let first = store.list().unwrap();
+        let ids: Vec<&str> = first.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["serena", "host-cloned"]);
+
+        let rewritten_raw = fs::read_to_string(&voices_path).unwrap();
+        assert!(!rewritten_raw.contains("\"id\": \"legacy-designed\""));
+        assert!(!rewritten_raw.contains("\"designed\""));
+        assert!(rewritten_raw.contains("\"frozenFromDesign\": \"legacy-designed\""));
+
+        let second = store.list().unwrap();
+        assert_eq!(first, second);
+
+        fs::write(&voices_path, "{ not valid json").unwrap();
+        assert!(matches!(store.list(), Err(CoreError::Json(_))));
     }
 }

@@ -101,14 +101,49 @@ pub struct ExportResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VoiceAuditionResult {
-    pub voice_id: String,
+pub struct AuditionAudio {
     pub text: String,
     pub spoken_text: String,
     pub audio_path: String,
     pub duration_ms: i32,
     pub waveform_peaks: Vec<f32>,
     pub seed: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceAuditionResult {
+    pub voice_id: String,
+    #[serde(flatten)]
+    pub audio: AuditionAudio,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceDesignAuditionResult {
+    pub instruct: String,
+    pub language: Option<String>,
+    pub speed: f64,
+    #[serde(flatten)]
+    pub audio: AuditionAudio,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VoiceDesignAuditionRequest<'a> {
+    pub instruct: &'a str,
+    pub raw_text: &'a str,
+    pub language: Option<&'a str>,
+    pub speed: Option<f64>,
+}
+
+struct AuditionSynthesisSpec<'a> {
+    file_prefix: &'a str,
+    raw_text: &'a str,
+    family: String,
+    voice_mode: TtsVoiceMode,
+    language: Option<String>,
+    effective_speed: f64,
+    apply_post_stretch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1425,7 +1460,6 @@ impl ProjectOrchestrator {
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<VoiceAuditionResult> {
         let voice = self.voice_store.get(voice_id)?;
-        let analysis = PronunciationNormalizer::analyze(raw_text, pronunciation);
         let effective_speed = voice.default_speed;
         let effective_instruct = voice.source.effective_instruct(None);
         let (voice_mode, family) = self.build_voice_mode(
@@ -1434,41 +1468,135 @@ impl ProjectOrchestrator {
             models,
             effective_speed,
         )?;
+        let apply_post_stretch = family == "qwen3_tts"
+            && !voice.source.is_cloned()
+            && (effective_speed - 1.0).abs() > 0.01;
+        let audio = self
+            .synthesize_audition_audio(
+                AuditionSynthesisSpec {
+                    file_prefix: &slug_id(voice_id, "voice"),
+                    raw_text,
+                    family,
+                    voice_mode,
+                    language: voice.language.clone(),
+                    effective_speed,
+                    apply_post_stretch,
+                },
+                client,
+                pronunciation,
+            )
+            .await?;
+
+        Ok(VoiceAuditionResult {
+            voice_id: voice.id,
+            audio,
+        })
+    }
+
+    pub async fn audition_voice_design<C: AudioInferenceClient>(
+        &self,
+        request: VoiceDesignAuditionRequest<'_>,
+        client: &C,
+        models: &ResolvedModelSet,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<VoiceDesignAuditionResult> {
+        let clean_instruct = request.instruct.trim();
+        if clean_instruct.is_empty() {
+            return Err(CoreError::Validation {
+                field: "instruct".into(),
+                detail: "音色描述不能为空".into(),
+            });
+        }
+        let clean_text = request.raw_text.trim();
+        if clean_text.is_empty() {
+            return Err(CoreError::Validation {
+                field: "text".into(),
+                detail: "试听文本不能为空".into(),
+            });
+        }
+        let model = models
+            .voice_design_tts
+            .clone()
+            .ok_or_else(|| CoreError::Engine("未安装 Qwen3-TTS VoiceDesign 设计模型".into()))?;
+        let clean_language = request
+            .language
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let effective_speed = request
+            .speed
+            .filter(|s| s.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.5, 2.0);
+        let apply_post_stretch =
+            model.family == "qwen3_tts" && (effective_speed - 1.0).abs() > 0.01;
+        let voice_mode = TtsVoiceMode::VoiceDesign {
+            model_id: model.id,
+            instruct: clean_instruct.to_string(),
+        };
+        let file_prefix = format!("voice-design-{}", uuid::Uuid::new_v4().simple());
+        let audio = self
+            .synthesize_audition_audio(
+                AuditionSynthesisSpec {
+                    file_prefix: &file_prefix,
+                    raw_text: clean_text,
+                    family: model.family,
+                    voice_mode,
+                    language: clean_language.clone(),
+                    effective_speed,
+                    apply_post_stretch,
+                },
+                client,
+                pronunciation,
+            )
+            .await?;
+
+        Ok(VoiceDesignAuditionResult {
+            instruct: clean_instruct.to_string(),
+            language: clean_language,
+            speed: effective_speed,
+            audio,
+        })
+    }
+
+    async fn synthesize_audition_audio<C: AudioInferenceClient>(
+        &self,
+        spec: AuditionSynthesisSpec<'_>,
+        client: &C,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<AuditionAudio> {
+        let analysis = PronunciationNormalizer::analyze(spec.raw_text, pronunciation);
         let seed: u32 = rand::rng().random_range(1..1_000_000);
 
         let audition_dir = self.paths.runtime_directory.join("auditions");
         fs::create_dir_all(&audition_dir)?;
-        let audio_path = audition_dir.join(format!("{}-{}.wav", slug_id(voice_id, "voice"), seed));
+        let audio_path = audition_dir.join(format!("{}-{}.wav", spec.file_prefix, seed));
         let request_options = TakeOnePaths::load_settings(&self.paths.settings_file)
-            .effective_family_params(&family)
+            .effective_family_params(&spec.family)
             .request_options;
 
         let req = TtsRequest {
-            family: family.clone(),
+            family: spec.family,
             text: analysis.spoken_text.clone(),
-            voice_mode,
-            language: voice.language.clone(),
-            speed: Some(effective_speed),
+            voice_mode: spec.voice_mode,
+            language: spec.language,
+            speed: Some(spec.effective_speed),
             seed: Some(seed),
             request_options,
         };
         let _metrics = client.synthesize(&req, &audio_path).await?;
-        if family == "qwen3_tts"
-            && !voice.source.is_cloned()
-            && (effective_speed - 1.0).abs() > 0.01
-        {
+        if spec.apply_post_stretch {
             AudioProcessor::time_stretch_pitch_preserving(
                 &audio_path,
                 &audio_path,
-                effective_speed,
+                spec.effective_speed,
             )?;
         }
         let stats = AudioProcessor::analyze_wav(&audio_path)?;
         let peaks = AudioProcessor::extract_waveform_peaks(&audio_path, 72)?;
 
-        Ok(VoiceAuditionResult {
-            voice_id: voice.id,
-            text: raw_text.to_string(),
+        Ok(AuditionAudio {
+            text: spec.raw_text.to_string(),
             spoken_text: analysis.spoken_text,
             audio_path: audio_path.to_string_lossy().into_owned(),
             duration_ms: stats.duration_ms,
@@ -1709,19 +1837,6 @@ impl ProjectOrchestrator {
                     model.family,
                 ))
             }
-            VoiceSource::Designed { instruct } => {
-                let model = models
-                    .voice_design_tts
-                    .clone()
-                    .ok_or_else(|| CoreError::Engine("未安装 Qwen3-TTS VoiceDesign 设计模型".into()))?;
-                Ok((
-                    TtsVoiceMode::VoiceDesign {
-                        model_id: model.id,
-                        instruct: effective_instruct.unwrap_or(instruct).to_string(),
-                    },
-                    model.family,
-                ))
-            }
         }
     }
 
@@ -1872,11 +1987,6 @@ fn checkpoint_group_key(source: &VoiceSource, models: &ResolvedModelSet) -> Stri
             .as_ref()
             .map(|m| m.id.clone())
             .unwrap_or_else(|| "custom_voice_tts".to_string()),
-        VoiceSource::Designed { .. } => models
-            .voice_design_tts
-            .as_ref()
-            .map(|m| m.id.clone())
-            .unwrap_or_else(|| "voice_design_tts".to_string()),
     }
 }
 
@@ -1914,6 +2024,7 @@ mod tests {
     use crate::domain::{CustomVoiceId, PronunciationEntry, SynthesisMetrics};
     use crate::engine::{AsrRequest, TranscriptionResult};
     use crate::store::models::ResolvedModel;
+    use crate::store::voices::ClonedVoiceOptions;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tempfile::tempdir;
@@ -2023,7 +2134,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_lifecycle_incremental_render_retry_retake_export_and_audition_freeze() {
+    async fn full_lifecycle_incremental_render_retry_retake_export_and_design_workshop() {
         let dir = tempdir().unwrap();
         let paths = TakeOnePaths::isolated(dir.path());
         paths.ensure_directories().unwrap();
@@ -2031,9 +2142,6 @@ mod tests {
         let voice_store = VoiceBankStore::new(paths.clone());
         let preset = voice_store
             .add_preset("serena".into(), "Serena".into(), CustomVoiceId::Serena, None)
-            .unwrap();
-        let designed = voice_store
-            .add_designed("warm-doc".into(), "温暖旁白".into(), "沉稳知性中文女声".into())
             .unwrap();
 
         let mut pron = PronunciationConfig::default();
@@ -2116,24 +2224,95 @@ mod tests {
         assert_eq!(first_word["segmentId"], "seg-001");
         assert_eq!(first_word["speaker"], "旁白");
 
-        // Instant VoiceDesign audition + one-click freeze to Cloned voice
+        let models_without_design = ResolvedModelSet {
+            voice_design_tts: None,
+            ..models.clone()
+        };
+        let missing_err = orch
+            .audition_voice_design(
+                VoiceDesignAuditionRequest {
+                    instruct: "沉稳知性中文女声",
+                    raw_text: "欢迎实测 5.20 版本。",
+                    language: Some("zh"),
+                    speed: None,
+                },
+                &fake,
+                &models_without_design,
+                &pron,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(missing_err, CoreError::Engine(_)));
+
+        let blank_err = orch
+            .audition_voice_design(
+                VoiceDesignAuditionRequest {
+                    instruct: "   ",
+                    raw_text: "欢迎实测",
+                    language: None,
+                    speed: None,
+                },
+                &fake,
+                &models,
+                &pron,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(blank_err, CoreError::Validation { field, .. } if field == "instruct"));
+
+        let voices_before = voice_store.list().unwrap().len();
         let audition = orch
-            .synthesize_voice_audition(&designed.id, "欢迎实测 5.20 版本。", &fake, &models, &pron)
+            .audition_voice_design(
+                VoiceDesignAuditionRequest {
+                    instruct: "  沉稳知性中文女声  ",
+                    raw_text: "欢迎实测 5.20 版本。",
+                    language: Some("zh"),
+                    speed: Some(1.25),
+                },
+                &fake,
+                &models,
+                &pron,
+            )
             .await
             .unwrap();
-        assert!(Path::new(&audition.audio_path).exists());
-        assert!(audition.spoken_text.contains("五点二零"));
+        assert_eq!(audition.instruct, "沉稳知性中文女声");
+        assert_eq!(audition.language.as_deref(), Some("zh"));
+        assert!((audition.speed - 1.25).abs() < 1e-6);
+        assert!(Path::new(&audition.audio.audio_path).exists());
+        assert!(audition.audio.spoken_text.contains("五点二零"));
+        assert!(
+            (audition.audio.duration_ms - 400).abs() <= 40,
+            "expected ~400ms after 1.25x stretch of 500ms audio, got {}ms",
+            audition.audio.duration_ms
+        );
+        assert_eq!(voice_store.list().unwrap().len(), voices_before);
 
-        let frozen = voice_store
-            .freeze_designed(
-                &designed.id,
-                "warm-doc-frozen".into(),
-                "温暖旁白 (固化)".into(),
-                Path::new(&audition.audio_path),
-                audition.text.clone(),
+        let saved = voice_store
+            .add_cloned(
+                "warm-doc-cloned".into(),
+                "温暖旁白".into(),
+                Path::new(&audition.audio.audio_path),
+                audition.audio.text.clone(),
+                ClonedVoiceOptions {
+                    design_instruct: Some(audition.instruct.clone()),
+                    language: audition.language.clone(),
+                    ..Default::default()
+                },
             )
             .unwrap();
-        assert!(matches!(frozen.source, VoiceSource::Cloned { .. }));
+        assert_eq!(saved.default_speed, 1.0);
+        assert_eq!(saved.source.effective_instruct(Some("额外情绪")), None);
+        match &saved.source {
+            VoiceSource::Cloned {
+                design_instruct,
+                frozen_from_design,
+                ..
+            } => {
+                assert_eq!(design_instruct.as_deref(), Some("沉稳知性中文女声"));
+                assert_eq!(frozen_from_design, &None);
+            }
+            other => panic!("expected Cloned, got {:?}", other),
+        }
     }
 
     #[tokio::test]
@@ -2157,7 +2336,7 @@ mod tests {
                 "大肥鱼".into(),
                 &src_master,
                 "今天天气真不错，我们一起来测试一下。".into(),
-                None,
+                ClonedVoiceOptions::default(),
             )
             .unwrap();
         let orig_ref = voice_store.resolve_reference_audio(&cloned).unwrap();
@@ -2345,16 +2524,16 @@ mod tests {
                 Some("温和".into()),
             )
             .unwrap();
-        let designed = voice_store
-            .add_designed("doc".into(), "纪录片".into(), "沉稳低沉".into())
-            .unwrap();
         let cloned = voice_store
             .add_cloned(
                 "host".into(),
                 "克隆主理人".into(),
                 &src_master,
                 "参考文本".into(),
-                None,
+                ClonedVoiceOptions {
+                    design_instruct: Some("沉稳低沉".into()),
+                    ..Default::default()
+                },
             )
             .unwrap();
 
@@ -2365,7 +2544,7 @@ mod tests {
                 &preset.id,
                 Some(
                     "[@旁白] 第一句。[停顿 200ms]\n\n\
-                     [@设计] 第二句。[语速 1.20]\n\n\
+                     [@旁白] 第二句。[语速 1.20][情绪 慷慨激昂]\n\n\
                      [@克隆] 第三句。[情绪 开心]",
                 ),
                 None,
@@ -2387,16 +2566,6 @@ mod tests {
         let _ = orch
             .upsert_cast_assignment(
                 &proj_dir,
-                "设计".into(),
-                designed.id.clone(),
-                Some(0.95),
-                Some("慷慨激昂".into()),
-                &pron,
-            )
-            .unwrap();
-        let _ = orch
-            .upsert_cast_assignment(
-                &proj_dir,
                 "克隆".into(),
                 cloned.id.clone(),
                 Some(1.05),
@@ -2408,7 +2577,7 @@ mod tests {
         let models = ResolvedModelSet {
             base_tts: Some(ResolvedModel::new("qwen3_tts_base", "qwen3_tts")),
             custom_voice_tts: Some(ResolvedModel::new("qwen3_tts_custom", "qwen3_tts")),
-            voice_design_tts: Some(ResolvedModel::new("qwen3_tts_design", "qwen3_tts")),
+            voice_design_tts: None,
             asr: None,
             aligner: None,
         };
@@ -2424,26 +2593,17 @@ mod tests {
         assert!(snap.cards[2].resolved_voice_is_cloned);
 
         let reqs = fake.synth_requests.lock().unwrap().clone();
-        let preset_req = reqs
+        let custom_instructs: Vec<Option<String>> = reqs
             .iter()
-            .find(|r| matches!(r.voice_mode, TtsVoiceMode::CustomVoice { .. }))
-            .unwrap();
-        match &preset_req.voice_mode {
-            TtsVoiceMode::CustomVoice { instruct, .. } => {
-                assert_eq!(instruct.as_deref(), Some("明快"));
-            }
-            _ => unreachable!(),
-        }
-        let design_req = reqs
-            .iter()
-            .find(|r| matches!(r.voice_mode, TtsVoiceMode::VoiceDesign { .. }))
-            .unwrap();
-        match &design_req.voice_mode {
-            TtsVoiceMode::VoiceDesign { instruct, .. } => {
-                assert_eq!(instruct, "沉稳低沉，慷慨激昂");
-            }
-            _ => unreachable!(),
-        }
+            .filter_map(|r| match &r.voice_mode {
+                TtsVoiceMode::CustomVoice { instruct, .. } => Some(instruct.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            custom_instructs,
+            vec![Some("明快".to_string()), Some("慷慨激昂".to_string())]
+        );
 
         let after_pause = orch
             .update_segment(
@@ -2578,17 +2738,25 @@ mod tests {
                 "English Host".into(),
                 &src_master,
                 "Hello world.".into(),
-                None,
+                ClonedVoiceOptions {
+                    language: Some("en".to_string()),
+                    ..Default::default()
+                },
             )
             .unwrap();
         en_cloned.language = Some("en".to_string());
-        let mut ja_design = voice_store
-            .add_designed("ja-design".into(), "Japanese Narrator".into(), "Calm Japanese".into())
+        let mut ja_preset = voice_store
+            .add_preset(
+                "ja-preset".into(),
+                "Japanese Narrator".into(),
+                CustomVoiceId::OnoAnna,
+                None,
+            )
             .unwrap();
-        ja_design.language = Some("ja".to_string());
+        ja_preset.language = Some("ja".to_string());
         voices.push(zh_preset.clone());
         voices.push(en_cloned.clone());
-        voices.push(ja_design.clone());
+        voices.push(ja_preset.clone());
         atomic_write_json(&paths.voices_directory.join("voices.json"), &voices).unwrap();
 
         let project_store = ProjectStore::new(paths.clone());
@@ -2613,13 +2781,13 @@ mod tests {
             .upsert_cast_assignment(&proj_dir, "英文".into(), en_cloned.id.clone(), None, None, &pron)
             .unwrap();
         let _ = orch
-            .upsert_cast_assignment(&proj_dir, "日文".into(), ja_design.id.clone(), None, None, &pron)
+            .upsert_cast_assignment(&proj_dir, "日文".into(), ja_preset.id.clone(), None, None, &pron)
             .unwrap();
 
         let models = ResolvedModelSet {
             base_tts: Some(ResolvedModel::new("qwen3_tts_base", "qwen3_tts")),
             custom_voice_tts: Some(ResolvedModel::new("qwen3_tts_custom", "qwen3_tts")),
-            voice_design_tts: Some(ResolvedModel::new("qwen3_tts_design", "qwen3_tts")),
+            voice_design_tts: None,
             asr: None,
             aligner: Some(ResolvedModel::new("qwen3_align", "qwen3_forced_aligner")),
         };
@@ -2642,9 +2810,9 @@ mod tests {
             &[
                 "tts:qwen3_tts_custom:中文一".to_string(),
                 "tts:qwen3_tts_custom:中文二".to_string(),
+                "tts:qwen3_tts_custom:日文一".to_string(),
                 "tts:qwen3_tts_base:英文一".to_string(),
                 "tts:qwen3_tts_base:英文二".to_string(),
-                "tts:qwen3_tts_design:日文一".to_string(),
             ]
         );
         assert_eq!(
@@ -2652,9 +2820,9 @@ mod tests {
             &[
                 "align:Chinese:中文一".to_string(),
                 "align:Chinese:中文二".to_string(),
+                "align:Japanese:日文一".to_string(),
                 "align:English:英文一".to_string(),
                 "align:English:英文二".to_string(),
-                "align:Japanese:日文一".to_string(),
             ]
         );
     }

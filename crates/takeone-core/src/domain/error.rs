@@ -20,9 +20,6 @@ pub enum CoreError {
     #[error("Voice already exists: {0}")]
     VoiceAlreadyExists(String),
 
-    #[error("Voice '{0}' is not a VoiceDesign profile and cannot be frozen")]
-    VoiceNotDesigned(String),
-
     #[error("Segment not found: {0}")]
     SegmentNotFound(String),
 

@@ -14,9 +14,10 @@ use takeone_core::domain::{
 };
 use takeone_core::engine::{AsrRequest, AudioInferenceClient, EngineLaunchConfig, LocalAudioEngine};
 use takeone_core::store::{
-    AudioImportInspection, ExportResult, ModelFamilySpec, ModelInventoryEntry, ModelStore,
-    ProjectOrchestrator, ProjectStore, ProjectSummary, PromotePronunciationResult, TakeOnePaths,
-    VoiceAuditionResult, VoiceBankStore, WorkbenchSnapshot,
+    AudioImportInspection, ClonedVoiceOptions, ExportResult, ModelFamilySpec, ModelInventoryEntry,
+    ModelStore, ProjectOrchestrator, ProjectStore, ProjectSummary, PromotePronunciationResult,
+    TakeOnePaths, VoiceAuditionResult, VoiceBankStore, VoiceDesignAuditionRequest,
+    VoiceDesignAuditionResult, WorkbenchSnapshot,
 };
 
 struct AppRuntime {
@@ -539,17 +540,23 @@ async fn add_cloned_voice(
     reference_text: String,
     trim_start_ms: Option<i32>,
     trim_end_ms: Option<i32>,
+    design_instruct: Option<String>,
+    language: Option<String>,
 ) -> Result<VoiceProfile, String> {
     let paths = state.paths.lock().await.clone();
     VoiceBankStore::new(paths)
-        .add_cloned_trimmed(
+        .add_cloned(
             id,
             display_name,
             Path::new(&source_audio_path),
             reference_text,
-            None,
-            trim_start_ms,
-            trim_end_ms,
+            ClonedVoiceOptions {
+                design_instruct,
+                frozen_from_design: None,
+                trim_start_ms,
+                trim_end_ms,
+                language,
+            },
         )
         .map_err(map_err)
 }
@@ -630,37 +637,31 @@ async fn transcribe_audio_file(
 }
 
 #[tauri::command]
-async fn add_designed_voice(
+async fn audition_voice_design(
     state: State<'_, AppRuntime>,
-    id: String,
-    display_name: String,
     instruct: String,
-) -> Result<VoiceProfile, String> {
+    text: String,
+    language: Option<String>,
+    speed: Option<f64>,
+) -> Result<VoiceDesignAuditionResult, String> {
     let paths = state.paths.lock().await.clone();
-    VoiceBankStore::new(paths)
-        .add_designed(id, display_name, instruct)
-        .map_err(map_err)
-}
-
-#[tauri::command]
-async fn freeze_designed_voice(
-    state: State<'_, AppRuntime>,
-    source_id: String,
-    new_id: String,
-    display_name: String,
-    sample_audio_path: String,
-    reference_text: String,
-) -> Result<VoiceProfile, String> {
-    let paths = state.paths.lock().await.clone();
-    VoiceBankStore::new(paths)
-        .freeze_designed(
-            &source_id,
-            new_id,
-            display_name,
-            Path::new(&sample_audio_path),
-            reference_text,
-        )
-        .map_err(map_err)
+    configure_engine_for_paths(&paths, &state.engine).await;
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let models = ModelStore::new(paths.clone()).resolve_installed_models();
+    let orch = ProjectOrchestrator::new(paths);
+    orch.audition_voice_design(
+        VoiceDesignAuditionRequest {
+            instruct: &instruct,
+            raw_text: &text,
+            language: language.as_deref(),
+            speed,
+        },
+        state.engine.as_ref(),
+        &models,
+        &settings.pronunciation,
+    )
+    .await
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1048,8 +1049,7 @@ pub fn run() {
             inspect_audio_file,
             inspect_voice_reference,
             transcribe_audio_file,
-            add_designed_voice,
-            freeze_designed_voice,
+            audition_voice_design,
             delete_voice,
             synthesize_voice_audition,
             update_pronunciation_rules,
