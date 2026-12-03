@@ -42,13 +42,21 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
 
     await saveShot(page, "01-light-bear.png");
 
-    // Switch accent to Things 蔚蓝 and back
+    await expect(page.getByTestId("topbar").locator(".accent-swatch-pill")).toHaveCount(0);
+    await expect(page.getByTestId("topbar").getByTestId("toggle-appearance")).toHaveCount(0);
+    await expect(page.getByTestId("floating-dock").locator('button[title*="项目目录"]')).toHaveCount(0);
+
+    await page.getByTestId("sidebar-engine-anchor").click();
+    await expect(page.getByTestId("settings-modal")).toBeVisible();
     await page.getByTestId("accent-things").click();
     await expect(page.locator("html")).toHaveAttribute("data-accent", "things");
+    await page.getByTestId("settings-close-btn").click();
     await saveShot(page, "02-light-things.png");
 
+    await page.getByTestId("sidebar-engine-anchor").click();
     await page.getByTestId("accent-bear").click();
     await expect(page.locator("html")).toHaveAttribute("data-accent", "bear");
+    await page.getByTestId("settings-close-btn").click();
 
     // Verify compact laptop viewport 1180x760 also maintains strict non-overlap
     await page.setViewportSize({ width: 1180, height: 760 });
@@ -139,9 +147,10 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
     await expect(page.getByTestId("inspector-take-take-02")).toHaveCount(0);
     await expect(page.getByTestId("inspector-take-take-01")).toHaveClass(/selected/);
 
-    // Switch to Dark mode, filter QC warnings, select seg-003
+    await page.getByTestId("sidebar-engine-anchor").click();
     await page.getByTestId("toggle-appearance").click();
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await page.getByTestId("settings-close-btn").click();
 
     await page.getByTestId("filter-qc").click();
     await expect(page.getByTestId("segment-row-seg-003")).toBeVisible();
@@ -169,6 +178,8 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
 
     await page.getByTestId("sidebar-voice-bank").click();
     await expect(page.getByTestId("voicebank-view")).toBeVisible();
+    await expect(page.getByTestId("voicebank-view").locator(".accent-swatch-pill")).toHaveCount(0);
+    await expect(page.getByTestId("voicebank-view").getByTestId("toggle-appearance")).toHaveCount(0);
     await expect(page.getByTestId("voicebank-grid")).toBeVisible();
     await expect(page.getByTestId("voicebank-drawer")).toHaveCount(0);
 
@@ -392,5 +403,98 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
 
     await page.getByTestId("settings-close-btn").click();
     await expect(page.getByTestId("settings-modal")).toHaveCount(0);
+  });
+
+  test("7. Serial render queue order, zero-shift card status, locks, cancel, pending-align QC, and stop", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      (window as unknown as { __TAKEONE_QUEUE_DELAY_MS__?: number }).__TAKEONE_QUEUE_DELAY_MS__ = 800;
+    });
+    await bootApp(page, 1440, 900);
+
+    await page.getByTestId("mode-markdown-btn").click();
+    const textarea = page.getByTestId("raw-script-textarea");
+    const existing = await textarea.inputValue();
+    await textarea.fill(
+      `${existing}\n` +
+        `[@主持人] 第五句克隆音色队列测试。\n\n` +
+        `[@嘉宾] 第六句预设音色归桶验证。\n\n` +
+        `[@主持人] 第七句克隆音色取消验证。\n`,
+    );
+    await page.getByTestId("save-raw-script-btn").click();
+    await page.getByTestId("mode-script-btn").click();
+
+    const seg4 = page.getByTestId("segment-row-seg-004");
+    const seg5 = page.getByTestId("segment-row-seg-005");
+    const seg4IdleBox = await seg4.boundingBox();
+    const seg5IdleBox = await seg5.boundingBox();
+    expect(seg4IdleBox).not.toBeNull();
+    expect(seg5IdleBox).not.toBeNull();
+    expect(seg4IdleBox!.height).toBeLessThanOrEqual(96);
+    expect(seg5IdleBox!.height).toBeLessThanOrEqual(96);
+
+    await page.getByTestId("topbar-render-btn").click();
+    await page.getByTestId("topbar-queue-btn").click();
+
+    const queuePopover = page.getByTestId("queue-popover");
+    await expect(queuePopover).toBeVisible();
+
+    const orderedIds = await queuePopover
+      .locator('[data-testid^="queue-item-"]')
+      .evaluateAll((els) => els.map((el) => el.getAttribute("data-testid")));
+    expect(orderedIds).toEqual([
+      "queue-item-seg-004",
+      "queue-item-seg-006",
+      "queue-item-seg-005",
+      "queue-item-seg-007",
+    ]);
+
+    await expect(page.getByTestId("seg-queue-status-seg-004")).toHaveText("配音中");
+    await expect(page.getByTestId("seg-queue-status-seg-006")).toHaveText("排队中");
+    await expect(page.getByTestId("seg-elapsed-seg-004")).toHaveText(/^\d+\.\ds$/);
+
+    const seg4ActiveBox = await seg4.boundingBox();
+    const seg5QueuedBox = await seg5.boundingBox();
+    expect(seg4ActiveBox!.height).toBeLessThanOrEqual(96);
+    expect(seg5QueuedBox!.height).toBeLessThanOrEqual(96);
+    expect(Math.abs(seg4ActiveBox!.height - seg4IdleBox!.height)).toBeLessThan(0.5);
+    expect(Math.abs(seg5QueuedBox!.height - seg5IdleBox!.height)).toBeLessThan(0.5);
+    expect(Math.abs(seg5QueuedBox!.y - seg5IdleBox!.y)).toBeLessThan(0.5);
+
+    const seg7 = page.getByTestId("segment-row-seg-007");
+    await seg7.click();
+    await expect(page.getByTestId("edit-seg-seg-007")).toBeDisabled();
+    await expect(seg7.getByTestId("card-speaker-chip")).toBeDisabled();
+    await expect(page.getByTestId("inspector-retake-btn")).toBeDisabled();
+    await expect(page.getByTestId("inspector-speed-slider")).toBeDisabled();
+    await expect(page.getByTestId("inspector-delete-seg-btn")).toBeDisabled();
+
+    await page.getByTestId("topbar-queue-btn").click();
+    await expect(queuePopover).toBeVisible();
+    await page.getByTestId("queue-cancel-seg-007").click();
+    await expect(page.getByTestId("queue-item-seg-007")).toHaveCount(0);
+    await expect(page.getByTestId("seg-queue-status-seg-007")).toHaveCount(0);
+    await expect(page.getByTestId("edit-seg-seg-007")).toBeEnabled();
+    await expect(page.getByTestId("inspector-speed-slider")).toBeEnabled();
+
+    await expect(page.getByTestId("seg-queue-status-seg-006")).toHaveText("配音中", { timeout: 3000 });
+    await expect(page.getByTestId("queue-item-seg-004")).toHaveAttribute("data-stage", "align");
+    await seg4.click();
+    await expect(page.getByTestId("inspector-pending-align")).toContainText("音频已就绪（待对齐）");
+    const seg4DoneTtsBox = await seg4.boundingBox();
+    expect(Math.abs(seg4DoneTtsBox!.height - seg4IdleBox!.height)).toBeLessThan(0.5);
+
+    await page.getByTestId("topbar-queue-btn").click();
+    await expect(queuePopover).toBeVisible();
+    await page.getByTestId("queue-stop-btn").click();
+    await expect(page.getByTestId("queue-item-seg-005")).toHaveCount(0);
+
+    await expect(page.getByTestId("topbar-queue-count")).toHaveCount(0, { timeout: 5000 });
+    await expect(page.getByTestId("inspector-pending-align")).toHaveCount(0);
+    await expect(page.getByTestId("seg-play-seg-004")).toBeVisible();
+    await expect(seg4.locator(".pill-badge")).toHaveCount(0);
+    const seg4FinalBox = await seg4.boundingBox();
+    expect(Math.abs(seg4FinalBox!.height - seg4IdleBox!.height)).toBeLessThan(0.5);
   });
 });

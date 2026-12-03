@@ -367,3 +367,51 @@ export interface AudioImportInspection {
   sampleRate: number;
   waveformPeaks: number[];
 }
+
+export type QueueItemStage = "tts" | "align";
+export type QueueItemStatus = "queued" | "synthesizing" | "aligning";
+export type ProjectQueuePhase = "idle" | "synthesizing" | "aligning" | "stopping";
+
+export interface RenderQueueItem {
+  segmentId: string;
+  speaker: string;
+  previewText: string;
+  stage: QueueItemStage;
+  status: QueueItemStatus;
+  startedAtMs: number | null;
+  cancellable: boolean;
+}
+
+export interface ProjectRenderQueueState {
+  projectID: string;
+  generation: number;
+  phase: ProjectQueuePhase;
+  items: RenderQueueItem[];
+  completedTtsCount: number;
+  totalPlannedCount: number;
+  lastError?: string | null;
+}
+
+export type RenderEnqueueMode =
+  | { mode: "batchIncremental" }
+  | { mode: "singleSegment"; segmentId: string; forceRetake: boolean };
+
+export interface EnqueueRenderResult {
+  queue: ProjectRenderQueueState;
+  enqueuedSegmentIds: string[];
+  skippedUnmappedSpeakers: string[];
+}
+
+export type RenderQueueEvent =
+  | { type: "queueUpdated"; state: ProjectRenderQueueState }
+  | { type: "snapshotUpdated"; projectID: string; generation: number; snapshot: WorkbenchSnapshot }
+  | {
+      type: "runCompleted";
+      projectID: string;
+      generation: number;
+      skippedUnmappedSpeakers: string[];
+      stoppedByUser: boolean;
+      error?: string | null;
+    };
+
+export type TakeQcDisplayStatus = "passed" | "warning" | "pendingAlignment";

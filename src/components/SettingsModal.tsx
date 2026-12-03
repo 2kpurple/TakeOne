@@ -729,6 +729,7 @@ export function SettingsModal({
                 className={`accent-dot-btn ${accent === "bear" ? "active" : ""}`}
                 onClick={() => onChangeAccent("bear")}
                 title="Bear 朱红"
+                data-testid="accent-bear"
               >
                 <span className="accent-dot" style={{ background: appearance === "dark" ? "#EE645B" : "#D6453D" }} />
               </button>
@@ -736,11 +737,17 @@ export function SettingsModal({
                 className={`accent-dot-btn ${accent === "things" ? "active" : ""}`}
                 onClick={() => onChangeAccent("things")}
                 title="Things 蔚蓝"
+                data-testid="accent-things"
               >
                 <span className="accent-dot" style={{ background: appearance === "dark" ? "#4E93FF" : "#2272E5" }} />
               </button>
             </div>
-            <button className="btn-icon" onClick={onToggleAppearance} title="切换浅色 / 深色">
+            <button
+              className="btn-icon"
+              onClick={onToggleAppearance}
+              title="切换浅色 / 深色"
+              data-testid="toggle-appearance"
+            >
               {appearance === "dark" ? <Sun size={13} /> : <Moon size={13} />}
             </button>
           </div>
@@ -852,10 +859,7 @@ export function SettingsModal({
                   </div>
                   <div style={{ height: 1, background: "var(--border-subtle)" }} />
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <div>
-                      <div style={{ fontSize: 12, fontWeight: 500 }}>模型下载源</div>
-                      <div style={{ fontSize: 11, color: "var(--text-tertiary)" }}>支持断点续传下载单文件 GGUF 权重</div>
-                    </div>
+                    <div style={{ fontSize: 12, fontWeight: 500 }}>模型下载源</div>
                     <select
                       className="field-input"
                       style={{ width: 196 }}

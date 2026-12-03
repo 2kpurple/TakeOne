@@ -3,14 +3,15 @@ import {
   ArrowUpRight,
   BookOpen,
   Check,
-  CheckCircle2,
   ChevronDown,
+  Clock,
   Copy,
   Crosshair,
   Download,
   Edit3,
   FolderOpen,
-  Moon,
+  ListOrdered,
+  Loader2,
   PanelRight,
   Pause,
   Play,
@@ -21,16 +22,21 @@ import {
   SkipForward,
   SlidersHorizontal,
   Sparkles,
-  Sun,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauriRuntime, stableColorIndex } from "../api/backend";
+import {
+  deriveTakeQcStatus,
+  getSegmentQueueItem,
+  isProjectRendering,
+} from "../state/renderQueueReducer";
 import type {
-  AppearanceMode,
   ExportResult,
   MasteringConfig,
+  ProjectRenderQueueState,
   PronunciationAutoRules,
   PronunciationSpan,
   QcWarning,
@@ -38,7 +44,6 @@ import type {
   SegmentDirectives,
   StemExportMode,
   TakeRecord,
-  ThemeAccent,
   VoiceProfile,
   WorkbenchSnapshot,
 } from "../types/takeone";
@@ -47,13 +52,9 @@ interface WorkbenchProps {
   snapshot: WorkbenchSnapshot;
   voices: VoiceProfile[];
   globalAutoRules: PronunciationAutoRules;
-  accent: ThemeAccent;
-  appearance: AppearanceMode;
   inspectorOpen: boolean;
-  isRendering: boolean;
-  renderingSegId: string | null;
-  onChangeAccent: (a: ThemeAccent) => void;
-  onToggleAppearance: () => void;
+  projectQueue?: ProjectRenderQueueState;
+  hasAlignerModel: boolean;
   onToggleInspector: () => void;
   onSaveRawScript: (rawScript: string) => Promise<void>;
   onUpdateSegment: (params: {
@@ -88,6 +89,8 @@ interface WorkbenchProps {
   onPromoteProjectPronunciationEntry: (entryId: string) => Promise<void>;
   onAddGlobalPronunciation: (term: string, spoken: string) => Promise<void>;
   onRender: (onlySegmentId: string | null, forceRetake: boolean) => Promise<void>;
+  onCancelQueuedSegment: (segmentId: string) => Promise<void>;
+  onStopRenderQueue: () => Promise<void>;
   onExport: (stemMode: StemExportMode, mastering: MasteringConfig) => Promise<ExportResult>;
   onReadAudioDataUrl: (audioPath: string) => Promise<string>;
   onRevealPath: (path: string) => Promise<void>;
@@ -251,13 +254,9 @@ export function Workbench({
   snapshot,
   voices,
   globalAutoRules,
-  accent,
-  appearance,
   inspectorOpen,
-  isRendering,
-  renderingSegId,
-  onChangeAccent,
-  onToggleAppearance,
+  projectQueue,
+  hasAlignerModel,
   onToggleInspector,
   onSaveRawScript,
   onUpdateSegment,
@@ -277,6 +276,8 @@ export function Workbench({
   onPromoteProjectPronunciationEntry,
   onAddGlobalPronunciation,
   onRender,
+  onCancelQueuedSegment,
+  onStopRenderQueue,
   onExport,
   onReadAudioDataUrl,
   onRevealPath,
@@ -288,6 +289,8 @@ export function Workbench({
   const [editDraft, setEditDraft] = useState("");
   const [rawDraft, setRawDraft] = useState(snapshot.rawScript);
   const [exportOpen, setExportOpen] = useState(false);
+  const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [stemMode, setStemMode] = useState<StemExportMode>("none");
   const [mastering, setMastering] = useState<MasteringConfig>(snapshot.config.mastering);
   const [exporting, setExporting] = useState(false);
@@ -314,6 +317,7 @@ export function Workbench({
   const castPopoverRef = useRef<HTMLDivElement | null>(null);
   const castAddPopoverRef = useRef<HTMLDivElement | null>(null);
   const projectRulesPopoverRef = useRef<HTMLDivElement | null>(null);
+  const queuePopoverRef = useRef<HTMLDivElement | null>(null);
   const speakerMenuRef = useRef<HTMLDivElement | null>(null);
   const selectionMenuRef = useRef<HTMLDivElement | null>(null);
   const [draftSpeed, setDraftSpeed] = useState<number>(1.0);
@@ -336,6 +340,27 @@ export function Workbench({
     y: number;
   } | null>(null);
   const [quickSpeakerDraft, setQuickSpeakerDraft] = useState<string>("");
+
+  const isProjectBusy = isProjectRendering(projectQueue);
+  const queueItems = projectQueue?.items ?? [];
+  const queueCount = queueItems.length;
+  const hasActiveQueueTimer = useMemo(
+    () => queueItems.some((item) => item.startedAtMs != null),
+    [queueItems],
+  );
+
+  useEffect(() => {
+    if (!hasActiveQueueTimer) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 100);
+    return () => window.clearInterval(id);
+  }, [hasActiveQueueTimer]);
+
+  useEffect(() => {
+    if (editingSegId && getSegmentQueueItem(projectQueue, editingSegId) !== null) {
+      setEditingSegId(null);
+    }
+  }, [editingSegId, projectQueue]);
 
   const voiceById = useMemo(() => new Map(voices.map((v) => [v.id, v])), [voices]);
 
@@ -390,7 +415,16 @@ export function Workbench({
   );
 
   useEffect(() => {
-    if (!castPopover && !castAddPopover && !projectRulesPopover && !speakerMenu && !selectionMenu) return;
+    if (
+      !castPopover &&
+      !castAddPopover &&
+      !projectRulesPopover &&
+      !queuePopoverOpen &&
+      !speakerMenu &&
+      !selectionMenu
+    ) {
+      return;
+    }
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
@@ -422,6 +456,15 @@ export function Workbench({
         }
         setProjectRulesPopover(null);
       }
+      if (queuePopoverOpen) {
+        if (
+          queuePopoverRef.current?.contains(target) ||
+          target.closest('[data-testid="topbar-queue-btn"]')
+        ) {
+          return;
+        }
+        setQueuePopoverOpen(false);
+      }
       if (speakerMenu) {
         if (
           speakerMenuRef.current?.contains(target) ||
@@ -440,7 +483,7 @@ export function Workbench({
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [castPopover, castAddPopover, projectRulesPopover, speakerMenu, selectionMenu]);
+  }, [castPopover, castAddPopover, projectRulesPopover, queuePopoverOpen, speakerMenu, selectionMenu]);
 
   useEffect(() => {
     if (!castPopover) return;
@@ -469,6 +512,14 @@ export function Workbench({
     () => snapshot.cards.filter((c) => selectedTakeOf(c) !== null),
     [snapshot.cards],
   );
+  const readyCardsRef = useRef(readyCards);
+  readyCardsRef.current = readyCards;
+  const cardsRef = useRef(snapshot.cards);
+  cardsRef.current = snapshot.cards;
+  const defaultPauseMsRef = useRef(snapshot.config.defaultPauseMs);
+  defaultPauseMsRef.current = snapshot.config.defaultPauseMs;
+  const playbackRateRef = useRef(playbackRate);
+  playbackRateRef.current = playbackRate;
 
   const totalReadyDurationMs = useMemo(
     () => readyCards.reduce((sum, c) => sum + (selectedTakeOf(c)?.durationMs ?? 0), 0),
@@ -531,7 +582,7 @@ export function Workbench({
 
   const startSegmentPlayback = useCallback(
     async (segId: string, startMs = 0) => {
-      const card = snapshot.cards.find((c) => c.id === segId);
+      const card = cardsRef.current.find((c) => c.id === segId);
       const take = card ? selectedTakeOf(card) : null;
       if (!card || !take) return;
 
@@ -547,13 +598,15 @@ export function Workbench({
           window.clearInterval(timerRef.current);
           timerRef.current = null;
         }
-        const idx = readyCards.findIndex((c) => c.id === segId);
-        if (idx >= 0 && idx + 1 < readyCards.length) {
-          const pauseMs = Math.max(0, card.directives.pauseAfterMs ?? snapshot.config.defaultPauseMs ?? 0);
-          const nextSegId = readyCards[idx + 1].id;
+        const latestReady = readyCardsRef.current;
+        const idx = latestReady.findIndex((c) => c.id === segId);
+        if (idx >= 0 && idx + 1 < latestReady.length) {
+          const latestCard = cardsRef.current.find((c) => c.id === segId) ?? card;
+          const pauseMs = Math.max(0, latestCard.directives.pauseAfterMs ?? defaultPauseMsRef.current ?? 0);
+          const nextSegId = latestReady[idx + 1].id;
           if (pauseMs > 0) {
             setIsPausingBetween(true);
-            const waitMs = Math.max(1, Math.round(pauseMs / playbackRate));
+            const waitMs = Math.max(1, Math.round(pauseMs / playbackRateRef.current));
             pauseTimerRef.current = window.setTimeout(() => {
               pauseTimerRef.current = null;
               setIsPausingBetween(false);
@@ -579,7 +632,7 @@ export function Workbench({
             : `${snapshot.projectDirectory.replace(/[\\/]+$/, "")}${sep}${take.audioFile}`;
           const dataUrl = await onReadAudioDataUrl(absPath);
           const audio = new Audio(dataUrl);
-          audio.playbackRate = playbackRate;
+          audio.playbackRate = playbackRateRef.current;
           audio.currentTime = clampedStart / 1000;
           audio.ontimeupdate = () => {
             setActiveTimeMs(Math.round(audio.currentTime * 1000));
@@ -595,7 +648,7 @@ export function Workbench({
 
       const startedWall = performance.now();
       timerRef.current = window.setInterval(() => {
-        const elapsed = (performance.now() - startedWall) * playbackRate;
+        const elapsed = (performance.now() - startedWall) * playbackRateRef.current;
         const nextMs = clampedStart + elapsed;
         if (nextMs >= take.durationMs) {
           setActiveTimeMs(take.durationMs);
@@ -606,11 +659,7 @@ export function Workbench({
       }, 60);
     },
     [
-      snapshot.cards,
-      snapshot.config.defaultPauseMs,
       snapshot.projectDirectory,
-      readyCards,
-      playbackRate,
       onReadAudioDataUrl,
       stopPlaybackTimers,
     ],
@@ -672,6 +721,7 @@ export function Workbench({
         setCastPopover(null);
         setCastAddPopover(null);
         setProjectRulesPopover(null);
+        setQueuePopoverOpen(false);
         setSpeakerMenu(null);
         setExportOpen(false);
         setEditingSegId(null);
@@ -683,6 +733,7 @@ export function Workbench({
         e.preventDefault();
         togglePlayPause();
       } else if ((e.key === "[" || e.key === "]") && selectedCard && selectedCard.takes.length > 1) {
+        if (isProjectBusy) return;
         e.preventDefault();
         const idx = selectedCard.takes.findIndex((t) => t.id === selectedCard.selectedTakeId);
         const current = idx >= 0 ? idx : selectedCard.takes.length - 1;
@@ -695,7 +746,7 @@ export function Workbench({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [togglePlayPause, selectedCard, onSelectTake]);
+  }, [togglePlayPause, selectedCard, onSelectTake, isProjectBusy]);
 
   // Compute global timeline playhead position
   const activePlayCard = snapshot.cards.find((c) => c.id === activePlaySegId) ?? readyCards[0] ?? null;
@@ -727,11 +778,14 @@ export function Workbench({
       setSelectionMenu(null);
       setPopoverState({ ...next, x, y });
     },
-    [],
+    [projectQueue],
   );
 
   const handleSegmentTextContextMenu = useCallback(
     (e: MouseEvent<HTMLDivElement>, card: SegmentCardDto) => {
+      if (getSegmentQueueItem(projectQueue, card.id) !== null) {
+        return;
+      }
       const container = e.currentTarget;
       const sel = window.getSelection();
       if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
@@ -823,11 +877,12 @@ export function Workbench({
       setPopoverState(null);
       setSelectionMenu({ x, y, anchorRect, payload });
     },
-    [],
+    [projectQueue],
   );
 
   const renderCardText = (card: SegmentCardDto) => {
     const take = selectedTakeOf(card);
+    const isCardLocked = getSegmentQueueItem(projectQueue, card.id) !== null;
     const showHighlight = activePlaySegId === card.id && take !== null && (isPlaying || activeTimeMs > 0);
     const hlRange = showHighlight && take ? activeHighlightRange(card, activeTimeMs, take.durationMs) : null;
 
@@ -836,6 +891,7 @@ export function Workbench({
         className="segment-text"
         onContextMenu={(e) => handleSegmentTextContextMenu(e, card)}
         onDoubleClick={() => {
+          if (isCardLocked) return;
           setEditingSegId(card.id);
           setEditDraft(card.spokenText);
         }}
@@ -884,6 +940,7 @@ export function Workbench({
               data-source={span.source}
               data-testid={`pron-token-${card.id}-${span.id}`}
               onClick={(e) => {
+                if (isCardLocked) return;
                 const sel = window.getSelection();
                 if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
                   return;
@@ -918,6 +975,8 @@ export function Workbench({
   };
 
   const selectedTake = selectedCard ? selectedTakeOf(selectedCard) : null;
+  const isSelectedSegLocked = selectedCard ? getSegmentQueueItem(projectQueue, selectedCard.id) !== null : false;
+  const selectedTakeQcStatus = deriveTakeQcStatus(selectedTake, hasAlignerModel);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }} data-testid="workbench-view">
@@ -951,7 +1010,10 @@ export function Workbench({
           <div style={{ position: "relative" }}>
             <button
               className="btn-secondary"
-              onClick={() => setExportOpen((v) => !v)}
+              onClick={() => {
+                setQueuePopoverOpen(false);
+                setExportOpen((v) => !v);
+              }}
               data-testid="topbar-export-btn"
             >
               <Download size={12.5} />
@@ -1013,7 +1075,7 @@ export function Workbench({
                 <button
                   className="btn-primary"
                   style={{ justifyContent: "center" }}
-                  disabled={exporting || snapshot.readyCount === 0}
+                  disabled={exporting || isProjectBusy || snapshot.readyCount === 0}
                   onClick={async () => {
                     setExporting(true);
                     try {
@@ -1042,45 +1104,153 @@ export function Workbench({
             )}
           </div>
 
+          <div style={{ position: "relative" }}>
+            <button
+              type="button"
+              className={`btn-secondary ${queuePopoverOpen ? "active" : ""}`}
+              onClick={() => {
+                setExportOpen(false);
+                setQueuePopoverOpen((v) => !v);
+              }}
+              data-testid="topbar-queue-btn"
+            >
+              {isProjectBusy ? <Loader2 size={12.5} className="spin" /> : <ListOrdered size={12.5} />}
+              <span>配音队列</span>
+              {queueCount > 0 && (
+                <span className="cta-count-pill queue-count-pill" data-testid="topbar-queue-count">
+                  {queueCount}
+                </span>
+              )}
+            </button>
+
+            {queuePopoverOpen && (
+              <div
+                ref={queuePopoverRef}
+                className="pron-popover queue-popover"
+                style={{ position: "absolute", top: "calc(100% + 8px)", right: 0 }}
+                data-testid="queue-popover"
+              >
+                <div className="card-title-row">
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <ListOrdered size={13} />
+                    <span>配音队列</span>
+                    <span className="queue-summary-meta">
+                      {projectQueue?.phase === "stopping"
+                        ? "停止中"
+                        : isProjectBusy
+                          ? `${projectQueue?.completedTtsCount ?? 0}/${projectQueue?.totalPlannedCount ?? 0}`
+                          : "空闲"}
+                    </span>
+                  </span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {isProjectBusy && (
+                      <button
+                        type="button"
+                        className="btn-secondary queue-stop-btn"
+                        disabled={projectQueue?.phase === "stopping"}
+                        onClick={() => void onStopRenderQueue()}
+                        data-testid="queue-stop-btn"
+                      >
+                        <Square size={10} />
+                        <span>{projectQueue?.phase === "stopping" ? "停止中" : "停止队列"}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="icon-mini-btn"
+                      onClick={() => setQueuePopoverOpen(false)}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+
+                {queueItems.length === 0 ? (
+                  <div className="queue-empty">暂无排队或进行中的配音任务</div>
+                ) : (
+                  <div className="queue-list">
+                    {queueItems.map((item) => {
+                      const statusLabel =
+                        item.status === "synthesizing"
+                          ? "配音中"
+                          : item.status === "aligning"
+                            ? "对齐中"
+                            : "排队中";
+                      const badgeTone =
+                        item.status === "synthesizing"
+                          ? "teal"
+                          : item.status === "aligning"
+                            ? "project"
+                            : "muted";
+                      const elapsedSec =
+                        item.startedAtMs != null
+                          ? `${(Math.max(0, nowMs - item.startedAtMs) / 1000).toFixed(1)}s`
+                          : null;
+
+                      return (
+                        <div
+                          key={`${item.stage}-${item.segmentId}`}
+                          className={`queue-item ${item.status !== "queued" ? "active" : ""}`}
+                          onClick={() => {
+                            setMode("script");
+                            setSelectedSegId(item.segmentId);
+                            rowRefs.current[item.segmentId]?.scrollIntoView({
+                              behavior: "smooth",
+                              block: "center",
+                            });
+                          }}
+                          data-testid={`queue-item-${item.segmentId}`}
+                          data-status={item.status}
+                          data-stage={item.stage}
+                        >
+                          <div className="queue-item-head">
+                            <span className={`pill-badge ${badgeTone}`}>{statusLabel}</span>
+                            <span className="queue-item-speaker">
+                              @{item.speaker} · {item.segmentId}
+                            </span>
+                            {elapsedSec !== null && (
+                              <span
+                                className="duration-mono queue-item-elapsed"
+                                data-testid={`queue-elapsed-${item.segmentId}`}
+                              >
+                                {elapsedSec}
+                              </span>
+                            )}
+                            {item.cancellable && (
+                              <button
+                                type="button"
+                                className="text-reset-btn queue-item-cancel-btn"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void onCancelQueuedSegment(item.segmentId);
+                                }}
+                                data-testid={`queue-cancel-${item.segmentId}`}
+                              >
+                                取消
+                              </button>
+                            )}
+                          </div>
+                          <div className="queue-item-preview">{item.previewText}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           <button
             className="btn-primary"
-            disabled={isRendering || !hasRenderableCard}
+            disabled={isProjectBusy || !hasRenderableCard}
             onClick={() => void onRender(null, false)}
             data-testid="topbar-render-btn"
           >
             <Sparkles size={13} />
-            <span>{isRendering ? "配音合成中..." : "增量配音"}</span>
-            {snapshot.pendingCount > 0 && !isRendering && (
+            <span>{isProjectBusy ? "配音合成中..." : "增量配音"}</span>
+            {snapshot.pendingCount > 0 && !isProjectBusy && (
               <span className="cta-count-pill">{snapshot.pendingCount}</span>
             )}
-          </button>
-
-          <div className="accent-swatch-pill">
-            <button
-              className={`accent-dot-btn ${accent === "bear" ? "active" : ""}`}
-              onClick={() => onChangeAccent("bear")}
-              title="Bear 朱红主题"
-              data-testid="accent-bear"
-            >
-              <span className="accent-dot" style={{ background: appearance === "dark" ? "#EE645B" : "#D6453D" }} />
-            </button>
-            <button
-              className={`accent-dot-btn ${accent === "things" ? "active" : ""}`}
-              onClick={() => onChangeAccent("things")}
-              title="Things 蔚蓝主题"
-              data-testid="accent-things"
-            >
-              <span className="accent-dot" style={{ background: appearance === "dark" ? "#4E93FF" : "#2272E5" }} />
-            </button>
-          </div>
-
-          <button
-            className="btn-icon"
-            onClick={onToggleAppearance}
-            title="切换浅色 / 深色模式 (⌘⇧L)"
-            data-testid="toggle-appearance"
-          >
-            {appearance === "dark" ? <Sun size={13.5} /> : <Moon size={13.5} />}
           </button>
 
           <button
@@ -1195,6 +1365,7 @@ export function Workbench({
               <button
                 type="button"
                 className="btn-secondary cast-add-btn"
+                disabled={isProjectBusy}
                 onClick={(e) => {
                   if (castAddPopover) {
                     setCastAddPopover(null);
@@ -1249,7 +1420,6 @@ export function Workbench({
                     <span className="filter-pill-count">{snapshot.qcWarningCount}</span>
                   </button>
                 </div>
-                <span className="filter-hint">划词或点击虚线词微调读法 · Space 试听</span>
               </div>
 
               <div className="script-scroll" data-testid="script-scroll">
@@ -1273,7 +1443,13 @@ export function Workbench({
                           const isElevated = isSelected;
                           const take = selectedTakeOf(card);
                           const speakerColor = SPEAKER_COLORS[card.speakerColorIndex % SPEAKER_COLORS.length];
-                          const isCardRendering = isRendering && (renderingSegId === null || renderingSegId === card.id);
+                          const queueItem = getSegmentQueueItem(projectQueue, card.id);
+                          const isSegLocked = queueItem !== null;
+                          const queueClass = queueItem
+                            ? queueItem.status === "queued"
+                              ? "queue-queued"
+                              : "queue-active"
+                            : "";
                           const hasCustomPause =
                             card.directives.pauseAfterMs != null &&
                             card.directives.pauseAfterMs !== snapshot.config.defaultPauseMs;
@@ -1286,7 +1462,7 @@ export function Workbench({
                               }}
                               className={`segment-row ${isElevated ? "elevated" : ""} ${
                                 isActivelyPlaying ? "playing-active" : ""
-                              }`}
+                              } ${queueClass}`}
                               onClick={() => {
                                 setSelectedSegId(card.id);
                                 if (!isPlaying && activePlaySegId !== card.id) {
@@ -1298,7 +1474,30 @@ export function Workbench({
                             >
                               <div className="segment-play-bar" />
                               <div className="segment-gutter">
-                                {take ? (
+                                {queueItem?.cancellable ? (
+                                  <button
+                                    type="button"
+                                    className="circle-play-btn queue-cancel"
+                                    title="取消排队"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void onCancelQueuedSegment(card.id);
+                                    }}
+                                    data-testid={`seg-cancel-queue-${card.id}`}
+                                  >
+                                    <X size={11} />
+                                  </button>
+                                ) : queueItem ? (
+                                  <button
+                                    type="button"
+                                    className="circle-play-btn queue-busy"
+                                    disabled
+                                    title={queueItem.status === "aligning" ? "正在对齐..." : "正在合成..."}
+                                    data-testid={`seg-queue-spinner-${card.id}`}
+                                  >
+                                    <Loader2 size={11} className="spin" />
+                                  </button>
+                                ) : take ? (
                                   <button
                                     type="button"
                                     className={`circle-play-btn ${isActivelyPlaying ? "active" : ""}`}
@@ -1329,8 +1528,12 @@ export function Workbench({
                                   <button
                                     type="button"
                                     className="circle-play-btn render-action"
-                                    title={isCardRendering ? "正在合成..." : "合成此句"}
-                                    disabled={isCardRendering || card.syncState.kind === "unmappedSpeaker"}
+                                    title="合成此句"
+                                    disabled={
+                                      isSegLocked ||
+                                      projectQueue?.phase === "stopping" ||
+                                      card.syncState.kind === "unmappedSpeaker"
+                                    }
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       void onRender(card.id, false);
@@ -1348,8 +1551,10 @@ export function Workbench({
                                     className={`speaker-chip clickable ${
                                       card.syncState.kind === "unmappedSpeaker" ? "unmapped" : ""
                                     }`}
+                                    disabled={isSegLocked}
                                     onClick={(e) => {
                                       e.stopPropagation();
+                                      if (isSegLocked) return;
                                       setSelectedSegId(card.id);
                                       const rect = e.currentTarget.getBoundingClientRect();
                                       const menuW = 248;
@@ -1408,32 +1613,60 @@ export function Workbench({
                                     <span className="seg-directive-hint">{card.directives.emotion}</span>
                                   ) : null}
 
-                                  {card.syncState.kind === "missing" && (
-                                    <span className="pill-badge muted">待合成</span>
-                                  )}
-                                  {card.syncState.kind === "stale" && (
-                                    <span className="pill-badge amber">已修改</span>
-                                  )}
-                                  {card.syncState.kind === "unmappedSpeaker" && (
-                                    <span className="pill-badge red">未绑定音色</span>
-                                  )}
-                                  {card.hasQcWarnings && (
-                                    <span className="pill-badge amber" data-testid={`qc-badge-${card.id}`}>
-                                      <AlertTriangle size={10} />
-                                      <span>质检告警</span>
+                                  {queueItem ? (
+                                    <span
+                                      className={`pill-badge ${
+                                        queueItem.status === "synthesizing"
+                                          ? "teal"
+                                          : queueItem.status === "aligning"
+                                            ? "project"
+                                            : "muted"
+                                      }`}
+                                      data-testid={`seg-queue-status-${card.id}`}
+                                    >
+                                      {queueItem.status === "synthesizing"
+                                        ? "配音中"
+                                        : queueItem.status === "aligning"
+                                          ? "对齐中"
+                                          : "排队中"}
                                     </span>
+                                  ) : (
+                                    <>
+                                      {card.syncState.kind === "missing" && (
+                                        <span className="pill-badge muted">待合成</span>
+                                      )}
+                                      {card.syncState.kind === "stale" && (
+                                        <span className="pill-badge amber">已修改</span>
+                                      )}
+                                      {card.syncState.kind === "unmappedSpeaker" && (
+                                        <span className="pill-badge red">未绑定音色</span>
+                                      )}
+                                      {card.hasQcWarnings && (
+                                        <span className="pill-badge amber" data-testid={`qc-badge-${card.id}`}>
+                                          <AlertTriangle size={10} />
+                                          <span>质检告警</span>
+                                        </span>
+                                      )}
+                                    </>
                                   )}
 
                                   <div className="segment-meta-right">
-                                    {take && (
+                                    {queueItem?.startedAtMs != null ? (
+                                      <span className="duration-mono" data-testid={`seg-elapsed-${card.id}`}>
+                                        {(Math.max(0, nowMs - queueItem.startedAtMs) / 1000).toFixed(1)}s
+                                      </span>
+                                    ) : take ? (
                                       <span className="duration-mono">{(take.durationMs / 1000).toFixed(1)}s</span>
-                                    )}
+                                    ) : null}
                                     <button
                                       type="button"
                                       className="icon-mini-btn seg-edit-btn"
                                       title="编辑本段台词"
+                                      disabled={isSegLocked}
+                                      style={isSegLocked ? { visibility: "hidden", pointerEvents: "none" } : undefined}
                                       onClick={(e) => {
                                         e.stopPropagation();
+                                        if (isSegLocked) return;
                                         setSelectedSegId(card.id);
                                         setEditingSegId(card.id);
                                         setEditDraft(card.spokenText);
@@ -1495,6 +1728,7 @@ export function Workbench({
                   <div style={{ padding: "14px 12px 20px" }}>
                     <button
                       className="btn-secondary"
+                      disabled={isProjectBusy}
                       onClick={() =>
                         void onAddSegment(
                           selectedCard?.speaker ?? snapshot.config.defaultSpeaker,
@@ -1612,14 +1846,6 @@ export function Workbench({
                   >
                     <Crosshair size={13.5} />
                   </button>
-
-                  <button
-                    className="icon-mini-btn"
-                    title="在文件管理器中打开项目目录"
-                    onClick={() => void onRevealPath(snapshot.projectDirectory)}
-                  >
-                    <FolderOpen size={13.5} />
-                  </button>
                 </div>
               </div>
             </>
@@ -1638,14 +1864,14 @@ export function Workbench({
                 <div style={{ display: "flex", gap: 8 }}>
                   <button
                     className="btn-secondary"
-                    disabled={rawDraft === snapshot.rawScript}
+                    disabled={isProjectBusy || rawDraft === snapshot.rawScript}
                     onClick={() => setRawDraft(snapshot.rawScript)}
                   >
                     <RotateCcw size={12} /> 还原
                   </button>
                   <button
                     className="btn-primary"
-                    disabled={rawDraft === snapshot.rawScript}
+                    disabled={isProjectBusy || rawDraft === snapshot.rawScript}
                     onClick={() => void onSaveRawScript(rawDraft)}
                     data-testid="save-raw-script-btn"
                   >
@@ -1663,6 +1889,7 @@ export function Workbench({
                   padding: 14,
                   resize: "none",
                 }}
+                disabled={isProjectBusy}
                 value={rawDraft}
                 onChange={(e) => setRawDraft(e.target.value)}
                 data-testid="raw-script-textarea"
@@ -1694,7 +1921,11 @@ export function Workbench({
                 <button
                   className="btn-primary"
                   style={{ justifyContent: "center" }}
-                  disabled={isRendering || selectedCard.syncState.kind === "unmappedSpeaker"}
+                  disabled={
+                    isSelectedSegLocked ||
+                    projectQueue?.phase === "stopping" ||
+                    selectedCard.syncState.kind === "unmappedSpeaker"
+                  }
                   onClick={() => void onRender(selectedCard.id, true)}
                   data-testid="qc-retake-btn"
                 >
@@ -1755,9 +1986,6 @@ export function Workbench({
             <div className="inspector-card">
               <div className="card-title-row">
                 <span>多版本抽卡对比</span>
-                <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-tertiary)" }}>
-                  [ / ] 切换
-                </span>
               </div>
 
               {selectedTake && (() => {
@@ -1839,6 +2067,7 @@ export function Workbench({
                         <button
                           type="button"
                           className="take-row-main"
+                          disabled={isProjectBusy}
                           onClick={() => void onSelectTake(selectedCard.id, tk.id)}
                         >
                           <div style={{ flex: 1, textAlign: "left", minWidth: 0 }}>
@@ -1855,6 +2084,7 @@ export function Workbench({
                         <button
                           type="button"
                           className="take-delete-btn"
+                          disabled={isProjectBusy}
                           title={`删除版本 ${tk.id}`}
                           aria-label={`删除版本 ${tk.id}`}
                           onClick={(e) => {
@@ -1880,7 +2110,11 @@ export function Workbench({
               <button
                 className="btn-secondary"
                 style={{ justifyContent: "center" }}
-                disabled={isRendering || selectedCard.syncState.kind === "unmappedSpeaker"}
+                disabled={
+                  isSelectedSegLocked ||
+                  projectQueue?.phase === "stopping" ||
+                  selectedCard.syncState.kind === "unmappedSpeaker"
+                }
                 onClick={() => void onRender(selectedCard.id, true)}
                 data-testid="inspector-retake-btn"
               >
@@ -1899,13 +2133,8 @@ export function Workbench({
               </div>
               <div className="tts-quote-block">
                 <div className="tts-quote-bar" />
-                <div>
-                  <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--text-tertiary)", marginBottom: 3 }}>
-                    实际送入 TTS 朗读
-                  </div>
-                  <div style={{ fontSize: 12, lineHeight: 1.55 }} data-testid="inspector-tts-text">
-                    {selectedCard.resolvedTtsText}
-                  </div>
+                <div style={{ fontSize: 12, lineHeight: 1.55 }} data-testid="inspector-tts-text">
+                  {selectedCard.resolvedTtsText}
                 </div>
               </div>
             </div>
@@ -1924,6 +2153,7 @@ export function Workbench({
                       <button
                         key={ms}
                         className={`pause-btn ${current === ms ? "active" : ""}`}
+                        disabled={isSelectedSegLocked}
                         onClick={() =>
                           void onUpdateSegment({
                             segmentId: selectedCard.id,
@@ -1960,6 +2190,7 @@ export function Workbench({
                       <button
                         type="button"
                         className="text-reset-btn"
+                        disabled={isSelectedSegLocked}
                         onClick={() =>
                           void onUpdateSegment({
                             segmentId: selectedCard.id,
@@ -1981,6 +2212,7 @@ export function Workbench({
                   max={1.3}
                   step={0.02}
                   style={{ width: "100%", accentColor: "var(--accent)" }}
+                  disabled={isSelectedSegLocked}
                   value={draftSpeed}
                   onChange={(e) => setDraftSpeed(Number(e.target.value))}
                   onPointerUp={() =>
@@ -2013,6 +2245,7 @@ export function Workbench({
                   <input
                     className="field-input"
                     placeholder="如：沉稳、热情、轻声旁白"
+                    disabled={isSelectedSegLocked}
                     value={draftEmotion}
                     onChange={(e) => setDraftEmotion(e.target.value)}
                     onBlur={() => {
@@ -2036,26 +2269,17 @@ export function Workbench({
               </div>
             </div>
 
-            {/* 6. Quiet Healthy QC Footer */}
-            {selectedTake && selectedTake.qcWarnings.length === 0 && (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 6,
-                  padding: "6px 10px",
-                  fontSize: 11.5,
-                  color: "var(--status-green)",
-                }}
-              >
-                <CheckCircle2 size={13} />
-                <span>音频质检 · 已通过</span>
+            {selectedTake && selectedTakeQcStatus === "pendingAlignment" && (
+              <div className="inspector-pending-align" data-testid="inspector-pending-align">
+                <Clock size={13} />
+                <span>音频已就绪（待对齐）</span>
               </div>
             )}
 
             <button
               className="btn-secondary"
               style={{ justifyContent: "center", color: "var(--status-red)" }}
+              disabled={isProjectBusy}
               onClick={() => void onDeleteSegment(selectedCard.id)}
               data-testid="inspector-delete-seg-btn"
             >
@@ -2133,7 +2357,7 @@ export function Workbench({
                   type="button"
                   className="btn-primary"
                   style={{ flex: 1, justifyContent: "center" }}
-                  disabled={!cleanDraft}
+                  disabled={!cleanDraft || getSegmentQueueItem(projectQueue, popoverState.segmentId) !== null}
                   onClick={async () => {
                     if (popoverState.mode === "span") {
                       await onApplyInlineOverride(popoverState.segmentId, popoverState.span, cleanDraft);
@@ -2155,7 +2379,7 @@ export function Workbench({
                 <button
                   type="button"
                   className="btn-secondary"
-                  disabled={!cleanDraft}
+                  disabled={!cleanDraft || isProjectBusy}
                   onClick={async () => {
                     await onAddProjectPronunciationEntry(popoverState.display, cleanDraft);
                     window.getSelection()?.removeAllRanges();
@@ -2185,6 +2409,7 @@ export function Workbench({
                   type="button"
                   className="btn-secondary"
                   style={{ justifyContent: "center" }}
+                  disabled={getSegmentQueueItem(projectQueue, popoverState.segmentId) !== null}
                   onClick={async () => {
                     await onRemoveInlineOverride(popoverState.segmentId, popoverState.span);
                     setPopoverState(null);
@@ -2226,6 +2451,7 @@ export function Workbench({
                 className="field-input"
                 style={{ width: 108, flexShrink: 0 }}
                 placeholder="原文"
+                disabled={isProjectBusy}
                 value={projDictTerm}
                 onChange={(e) => setProjDictTerm(e.target.value)}
                 data-testid="proj-dict-term-input"
@@ -2234,10 +2460,11 @@ export function Workbench({
                 className="field-input"
                 style={{ flex: 1, minWidth: 0 }}
                 placeholder="读法"
+                disabled={isProjectBusy}
                 value={projDictSpoken}
                 onChange={(e) => setProjDictSpoken(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && projDictTerm.trim() && projDictSpoken.trim()) {
+                  if (e.key === "Enter" && !isProjectBusy && projDictTerm.trim() && projDictSpoken.trim()) {
                     void (async () => {
                       await onAddProjectPronunciationEntry(projDictTerm.trim(), projDictSpoken.trim());
                       setProjDictTerm("");
@@ -2251,7 +2478,7 @@ export function Workbench({
                 type="button"
                 className="btn-primary"
                 style={{ padding: "5px 10px" }}
-                disabled={!projDictTerm.trim() || !projDictSpoken.trim()}
+                disabled={isProjectBusy || !projDictTerm.trim() || !projDictSpoken.trim()}
                 onClick={async () => {
                   await onAddProjectPronunciationEntry(projDictTerm.trim(), projDictSpoken.trim());
                   setProjDictTerm("");
@@ -2282,6 +2509,7 @@ export function Workbench({
                         type="button"
                         className="text-reset-btn proj-promote-btn"
                         title="移入全局词典"
+                        disabled={isProjectBusy}
                         onClick={() => void onPromoteProjectPronunciationEntry(entry.id)}
                         data-testid="promote-proj-entry"
                         data-term={entry.term}
@@ -2293,6 +2521,7 @@ export function Workbench({
                         type="button"
                         className="icon-mini-btn"
                         title="删除项目词条"
+                        disabled={isProjectBusy}
                         onClick={() => void onDeleteProjectPronunciationEntry(entry.id)}
                         data-testid="delete-proj-entry"
                         data-term={entry.term}
@@ -2316,6 +2545,7 @@ export function Workbench({
               </div>
               <input
                 type="checkbox"
+                disabled={isProjectBusy}
                 checked={autoOverride !== null}
                 onChange={(e) => {
                   if (e.target.checked) {
@@ -2344,6 +2574,7 @@ export function Workbench({
                     </div>
                     <input
                       type="checkbox"
+                      disabled={isProjectBusy}
                       checked={autoOverride[key]}
                       onChange={(e) =>
                         void onUpdateProjectPronunciationRules({
@@ -2418,6 +2649,7 @@ export function Workbench({
                 <select
                   id="cast-voice-select"
                   className="field-input"
+                  disabled={isProjectBusy}
                   value={boundVoice ? boundVoice.id : ""}
                   onChange={(e) => {
                     const nextVoiceId = e.target.value;
@@ -2455,7 +2687,7 @@ export function Workbench({
                       <button
                         type="button"
                         className="text-reset-btn"
-                        disabled={!boundVoice}
+                        disabled={!boundVoice || isProjectBusy}
                         onClick={() => {
                           setCastDraftSpeed("");
                           void savePersona(null);
@@ -2474,7 +2706,7 @@ export function Workbench({
                     max={1.4}
                     step={0.02}
                     style={{ flex: 1, accentColor: "var(--accent)" }}
-                    disabled={!boundVoice}
+                    disabled={!boundVoice || isProjectBusy}
                     value={Math.max(0.7, Math.min(1.4, sliderValue))}
                     onChange={(e) => setCastDraftSpeed(Number(e.target.value).toFixed(2))}
                     onPointerUp={() => void savePersona()}
@@ -2487,7 +2719,7 @@ export function Workbench({
                     className="field-input"
                     style={{ width: 72, fontFamily: "var(--font-mono)", textAlign: "right" }}
                     placeholder={(boundVoice?.defaultSpeed ?? 1.0).toFixed(2)}
-                    disabled={!boundVoice}
+                    disabled={!boundVoice || isProjectBusy}
                     value={castDraftSpeed}
                     onChange={(e) => setCastDraftSpeed(e.target.value)}
                     onBlur={() => void savePersona()}
@@ -2511,7 +2743,7 @@ export function Workbench({
                   <input
                     className="field-input"
                     placeholder="默认继承音色设置，如：温和克制、节奏明快"
-                    disabled={!boundVoice}
+                    disabled={!boundVoice || isProjectBusy}
                     value={castDraftInstruct}
                     onChange={(e) => setCastDraftInstruct(e.target.value)}
                     onBlur={() => void savePersona()}
@@ -2530,7 +2762,7 @@ export function Workbench({
                   type="button"
                   className="btn-primary"
                   style={{ padding: "5px 11px", fontSize: 11.5 }}
-                  disabled={!boundVoice}
+                  disabled={!boundVoice || isProjectBusy}
                   onClick={() => void savePersona()}
                   data-testid="cast-save-btn"
                 >
@@ -2546,10 +2778,11 @@ export function Workbench({
                 <div style={{ display: "flex", gap: 6 }}>
                   <input
                     className="field-input"
+                    disabled={isProjectBusy}
                     value={castRenameDraft}
                     onChange={(e) => setCastRenameDraft(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && castRenameDraft.trim() && castRenameDraft.trim() !== sp) {
+                      if (e.key === "Enter" && !isProjectBusy && castRenameDraft.trim() && castRenameDraft.trim() !== sp) {
                         void (async () => {
                           const nextName = castRenameDraft.trim();
                           const ok = await onRenameSpeaker(sp, nextName);
@@ -2564,7 +2797,7 @@ export function Workbench({
                   <button
                     type="button"
                     className="btn-secondary"
-                    disabled={!castRenameDraft.trim() || castRenameDraft.trim() === sp}
+                    disabled={isProjectBusy || !castRenameDraft.trim() || castRenameDraft.trim() === sp}
                     onClick={async () => {
                       const nextName = castRenameDraft.trim();
                       const ok = await onRenameSpeaker(sp, nextName);
@@ -2591,7 +2824,7 @@ export function Workbench({
                   type="button"
                   className="btn-secondary"
                   style={{ color: isDefault || isUsedInScript ? undefined : "var(--status-red)" }}
-                  disabled={isDefault || isUsedInScript}
+                  disabled={isProjectBusy || isDefault || isUsedInScript}
                   onClick={async () => {
                     const ok = await onDeleteSpeaker(sp);
                     if (ok) setCastPopover(null);
@@ -2712,7 +2945,7 @@ export function Workbench({
 
       {speakerMenu && (() => {
         const targetCard = snapshot.cards.find((c) => c.id === speakerMenu.segmentId);
-        if (!targetCard) return null;
+        if (!targetCard || getSegmentQueueItem(projectQueue, targetCard.id) !== null) return null;
         const switchTo = async (nextSpeaker: string) => {
           const clean = nextSpeaker.trim();
           if (!clean) return;

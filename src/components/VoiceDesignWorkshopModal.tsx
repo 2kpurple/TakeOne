@@ -302,12 +302,7 @@ export function VoiceDesignWorkshopModal({
         <div className="workshop-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Sparkles size={15} style={{ color: "var(--accent)" }} />
-            <div>
-              <div style={{ fontSize: 14.5, fontWeight: 600 }}>音色设计工坊 · VoiceDesign</div>
-              <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-                用自然语言捏出理想声线，多轮试听对比后将满意样本直接固化入库为克隆音色
-              </div>
-            </div>
+            <div style={{ fontSize: 14.5, fontWeight: 600 }}>音色设计工坊 · VoiceDesign</div>
           </div>
           <button
             type="button"
@@ -461,11 +456,6 @@ export function VoiceDesignWorkshopModal({
               <span className="workshop-label">
                 本次试听候选 ({state.candidates.length})
               </span>
-              {state.candidates.length > 0 && (
-                <span style={{ fontSize: 11, color: "var(--text-tertiary)" }}>
-                  点击候选行选中后即可固化入库
-                </span>
-              )}
             </div>
 
             {state.candidates.length === 0 ? (
@@ -579,7 +569,7 @@ export function VoiceDesignWorkshopModal({
 
             <div className="workshop-section">
               <label className="workshop-label" htmlFor="workshop-save-reftext">
-                母带参考文本（已自动填入实际朗读文本，可微调）
+                母带参考文本
               </label>
               <textarea
                 id="workshop-save-reftext"

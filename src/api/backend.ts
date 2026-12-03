@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AlignedWord,
@@ -6,6 +7,7 @@ import type {
   BootstrapPayload,
   CustomVoiceId,
   EngineStatus,
+  EnqueueRenderResult,
   ExportResult,
   MasteringConfig,
   ModelDownloadMirror,
@@ -15,12 +17,17 @@ import type {
   ModelParamsUpdateResult,
   ProjectConfig,
   ProjectPronunciationConfig,
+  ProjectQueuePhase,
+  ProjectRenderQueueState,
   PromotePronunciationResult,
   PronunciationAnalysis,
   PronunciationAutoRules,
   PronunciationConfig,
   PronunciationSpan,
   PronunciationSpanSource,
+  RenderEnqueueMode,
+  RenderQueueEvent,
+  RenderQueueItem,
   ScriptParseWarning,
   SegmentCardDto,
   SegmentDirectives,
@@ -107,11 +114,11 @@ export interface TakeOneBackend {
     projectId: string,
     entryId: string,
   ): Promise<PromotePronunciationResult>;
-  renderProject(
-    projectId: string,
-    onlySegmentId: string | null,
-    forceRetake: boolean,
-  ): Promise<WorkbenchSnapshot>;
+  enqueueRender(projectId: string, mode: RenderEnqueueMode): Promise<EnqueueRenderResult>;
+  cancelQueuedSegment(projectId: string, segmentId: string): Promise<ProjectRenderQueueState>;
+  stopRenderQueue(projectId: string): Promise<ProjectRenderQueueState>;
+  getRenderQueueState(projectId: string): Promise<ProjectRenderQueueState>;
+  subscribeRenderEvents(handler: (event: RenderQueueEvent) => void): () => void;
   exportProject(
     projectId: string,
     stemMode: StemExportMode,
@@ -299,12 +306,35 @@ class TauriBackend implements TakeOneBackend {
       entryId,
     });
   }
-  renderProject(projectId: string, onlySegmentId: string | null, forceRetake: boolean) {
-    return invoke<WorkbenchSnapshot>("render_project", {
-      projectId,
-      onlySegmentId,
-      forceRetake,
+  enqueueRender(projectId: string, mode: RenderEnqueueMode) {
+    return invoke<EnqueueRenderResult>("enqueue_render", { projectId, mode });
+  }
+  cancelQueuedSegment(projectId: string, segmentId: string) {
+    return invoke<ProjectRenderQueueState>("cancel_queued_segment", { projectId, segmentId });
+  }
+  stopRenderQueue(projectId: string) {
+    return invoke<ProjectRenderQueueState>("stop_render_queue", { projectId });
+  }
+  getRenderQueueState(projectId: string) {
+    return invoke<ProjectRenderQueueState>("get_render_queue_state", { projectId });
+  }
+  subscribeRenderEvents(handler: (event: RenderQueueEvent) => void): () => void {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen<RenderQueueEvent>("render-queue-event", (ev) => {
+      if (!disposed) handler(ev.payload);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
+    return () => {
+      disposed = true;
+      unlisten?.();
+      unlisten = null;
+    };
   }
   exportProject(projectId: string, stemMode: StemExportMode, mastering?: MasteringConfig) {
     return invoke<ExportResult>("export_project", { projectId, stemMode, mastering });
@@ -969,6 +999,74 @@ interface FixtureProjectState {
   manifest: Record<string, FixtureManifestEntry>;
 }
 
+interface QueuedFixtureTtsItem {
+  seg: ParsedFixtureSegment;
+  checkpointKey: string;
+  voiceId: string;
+  effectiveSpeed: number;
+  synthesisFingerprint: string;
+  previewText: string;
+}
+
+interface QueuedFixtureAlignItem {
+  segmentId: string;
+  takeId: string;
+  speaker: string;
+  previewText: string;
+}
+
+interface FixtureQueueRuntime {
+  projectID: string;
+  generation: number;
+  phase: ProjectQueuePhase;
+  activeTts: (QueuedFixtureTtsItem & { startedAtMs: number }) | null;
+  activeAlign: (QueuedFixtureAlignItem & { startedAtMs: number }) | null;
+  ttsQueue: QueuedFixtureTtsItem[];
+  alignQueue: QueuedFixtureAlignItem[];
+  completedTtsCount: number;
+  totalPlannedCount: number;
+  skippedUnmappedSpeakers: string[];
+  stopRequested: boolean;
+  lastError: string | null;
+}
+
+function previewTextFor(displayText: string): string {
+  const singleLine = displayText.trim().replace(/\s+/g, " ");
+  const chars = Array.from(singleLine);
+  if (chars.length <= 48) return singleLine;
+  return `${chars.slice(0, 48).join("")}...`;
+}
+
+function readFixtureQueueDelayMs(): number {
+  if (typeof window === "undefined") return 0;
+  const raw = (window as { __TAKEONE_QUEUE_DELAY_MS__?: unknown }).__TAKEONE_QUEUE_DELAY_MS__;
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+function yieldFixtureStep(delayMs: number): Promise<void> {
+  if (delayMs > 0) {
+    return new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  return Promise.resolve();
+}
+
+function buildFixtureAlignedWords(displayText: string, durationMs: number): AlignedWord[] {
+  const chars = Array.from(displayText.trim());
+  if (chars.length === 0) return [];
+  const chunkCount = Math.min(4, Math.max(1, Math.ceil(chars.length / 6)));
+  const step = Math.ceil(chars.length / chunkCount);
+  const words: AlignedWord[] = [];
+  const slotMs = Math.max(150, Math.floor((durationMs - 200) / chunkCount));
+  for (let i = 0; i < chunkCount; i++) {
+    const chunk = chars.slice(i * step, (i + 1) * step).join("");
+    if (!chunk) continue;
+    const startMs = 100 + i * slotMs;
+    const endMs = Math.min(durationMs - 50, startMs + slotMs - 40);
+    words.push({ word: chunk, startMs, endMs: Math.max(startMs + 40, endMs) });
+  }
+  return words;
+}
+
 function makePeaks(seed: number, n = 108): number[] {
   return Array.from({ length: n }, (_, i) => {
     const env = Math.sin(((i + 1) / (n + 1)) * Math.PI);
@@ -1238,6 +1336,10 @@ class BrowserFixtureBackend implements TakeOneBackend {
   private designSeq = 0;
 
   private projects: Record<string, FixtureProjectState>;
+  private queueRuntimes: Record<string, FixtureQueueRuntime> = {};
+  private queueProjectOrder: string[] = [];
+  private queueInFlight = false;
+  private renderListeners = new Set<(event: RenderQueueEvent) => void>();
   private engineStatus: EngineStatus = {
     state: "ready",
     port: 18421,
@@ -1540,6 +1642,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
             {
               id: "take-01",
               audioFile: "takes/seg-002/take-01.wav",
+              alignFile: "takes/seg-002/take-01.align.json",
               durationMs: 3420,
               source: {
                 synthesized: {
@@ -1679,6 +1782,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
   async unmountExternalProject() {}
 
   async saveRawScript(projectId: string, rawScript: string) {
+    this.assertProjectStructuralMutable(projectId);
     const proj = this.projects[projectId];
     proj.rawScript = rawScript;
     proj.config.updatedAt = new Date().toISOString();
@@ -1692,6 +1796,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
     spokenText: string;
     directives: SegmentDirectives;
   }) {
+    this.assertSegmentMutable(params.projectId, params.segmentId);
     const proj = this.projects[params.projectId];
     const resolvedSpeaker = params.speaker.trim()
       ? validateSpeakerName(params.speaker)
@@ -1727,6 +1832,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
   }
 
   async addSegment(projectId: string, speaker: string, spokenText: string) {
+    this.assertProjectStructuralMutable(projectId);
     const proj = this.projects[projectId];
     const resolvedSpeaker = speaker.trim()
       ? validateSpeakerName(speaker)
@@ -1756,6 +1862,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
   }
 
   async deleteSegment(projectId: string, segmentId: string) {
+    this.assertProjectStructuralMutable(projectId);
     const proj = this.projects[projectId];
     const parsed = parseScriptMarkdown(
       proj.rawScript,
@@ -1783,6 +1890,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
     speed?: number | null;
     instruct?: string | null;
   }) {
+    this.assertProjectStructuralMutable(params.projectId);
     const proj = this.projects[params.projectId];
     const cleanSpeaker = validateSpeakerName(params.speaker);
     const cleanVoiceId = params.voiceId.trim();
@@ -1804,6 +1912,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
   }
 
   async renameSpeaker(params: { projectId: string; oldSpeaker: string; newSpeaker: string }) {
+    this.assertProjectStructuralMutable(params.projectId);
     const proj = this.projects[params.projectId];
     const cleanOld = params.oldSpeaker.trim();
     if (!cleanOld) throw new Error("原角色名不能为空");
@@ -1863,6 +1972,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
   }
 
   async deleteSpeaker(projectId: string, speaker: string) {
+    this.assertProjectStructuralMutable(projectId);
     const proj = this.projects[projectId];
     const cleanSpeaker = speaker.trim();
     if (!cleanSpeaker) throw new Error("角色名不能为空");
@@ -1884,6 +1994,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
   }
 
   async selectTake(projectId: string, segmentId: string, takeId: string) {
+    this.assertProjectStructuralMutable(projectId);
     const proj = this.projects[projectId];
     const entry = proj.manifest[segmentId];
     if (!entry || !entry.takes.some((t) => t.id === takeId)) {
@@ -1894,6 +2005,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
   }
 
   async deleteTake(projectId: string, segmentId: string, takeId: string) {
+    this.assertProjectStructuralMutable(projectId);
     const proj = this.projects[projectId];
     const entry = proj.manifest[segmentId];
     if (!entry) throw new Error(`找不到段落 ${segmentId}`);
@@ -1912,6 +2024,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
     span: PronunciationSpan,
     newSpoken: string,
   ) {
+    this.assertSegmentMutable(projectId, segmentId);
     const snap = await this.loadProjectSnapshot(projectId);
     const card = snap.cards.find((c) => c.id === segmentId);
     if (!card) throw new Error(`找不到段落 ${segmentId}`);
@@ -1935,6 +2048,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
     displayCharEnd: number,
     newSpoken: string,
   ) {
+    this.assertSegmentMutable(projectId, segmentId);
     const snap = await this.loadProjectSnapshot(projectId);
     const card = snap.cards.find((c) => c.id === segmentId);
     if (!card) throw new Error(`找不到段落 ${segmentId}`);
@@ -1956,6 +2070,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
   }
 
   async removeInlineOverride(projectId: string, segmentId: string, span: PronunciationSpan) {
+    this.assertSegmentMutable(projectId, segmentId);
     const snap = await this.loadProjectSnapshot(projectId);
     const card = snap.cards.find((c) => c.id === segmentId);
     if (!card) throw new Error(`找不到段落 ${segmentId}`);
@@ -1978,6 +2093,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
     spoken: string,
     note?: string,
   ) {
+    this.assertProjectStructuralMutable(projectId);
     const proj = this.projects[projectId];
     const cleanTerm = term.trim();
     const cleanSpoken = spoken.trim();
@@ -2001,6 +2117,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
   }
 
   async deleteProjectPronunciationEntry(projectId: string, entryId: string) {
+    this.assertProjectStructuralMutable(projectId);
     const proj = this.projects[projectId];
     proj.config.pronunciation.entries = proj.config.pronunciation.entries.filter(
       (e) => e.id !== entryId,
@@ -2013,6 +2130,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
     projectId: string,
     autoRulesOverride: PronunciationAutoRules | null,
   ) {
+    this.assertProjectStructuralMutable(projectId);
     const proj = this.projects[projectId];
     proj.config.pronunciation.autoRulesOverride = autoRulesOverride
       ? { ...autoRulesOverride }
@@ -2025,6 +2143,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
     projectId: string,
     entryId: string,
   ): Promise<PromotePronunciationResult> {
+    this.assertProjectStructuralMutable(projectId);
     const proj = this.projects[projectId];
     const idx = proj.config.pronunciation.entries.findIndex((e) => e.id === entryId);
     if (idx === -1) throw new Error(`项目词典词条 ${entryId} 不存在`);
@@ -2052,8 +2171,377 @@ class BrowserFixtureBackend implements TakeOneBackend {
     };
   }
 
-  async renderProject(projectId: string, onlySegmentId: string | null, forceRetake: boolean) {
+  private emitRenderEvent(event: RenderQueueEvent) {
+    for (const listener of [...this.renderListeners]) {
+      listener(structuredClone(event));
+    }
+  }
+
+  private getOrCreateQueueRuntime(projectId: string): FixtureQueueRuntime {
+    return (this.queueRuntimes[projectId] ??= {
+      projectID: projectId,
+      generation: 0,
+      phase: "idle",
+      activeTts: null,
+      activeAlign: null,
+      ttsQueue: [],
+      alignQueue: [],
+      completedTtsCount: 0,
+      totalPlannedCount: 0,
+      skippedUnmappedSpeakers: [],
+      stopRequested: false,
+      lastError: null,
+    });
+  }
+
+  private isSegmentQueuedOrActive(runtime: FixtureQueueRuntime, segmentId: string): boolean {
+    return (
+      runtime.activeTts?.seg.id === segmentId ||
+      runtime.activeAlign?.segmentId === segmentId ||
+      runtime.ttsQueue.some((q) => q.seg.id === segmentId) ||
+      runtime.alignQueue.some((q) => q.segmentId === segmentId)
+    );
+  }
+
+  private isSegmentActiveOrAligning(runtime: FixtureQueueRuntime, segmentId: string): boolean {
+    return (
+      runtime.activeTts?.seg.id === segmentId ||
+      runtime.activeAlign?.segmentId === segmentId ||
+      runtime.alignQueue.some((q) => q.segmentId === segmentId)
+    );
+  }
+
+  private hasQueueWork(runtime: FixtureQueueRuntime): boolean {
+    return (
+      runtime.activeTts !== null ||
+      runtime.activeAlign !== null ||
+      runtime.ttsQueue.length > 0 ||
+      runtime.alignQueue.length > 0
+    );
+  }
+
+  private assertSegmentMutable(projectId: string, segmentId: string) {
+    const runtime = this.queueRuntimes[projectId];
+    if (!runtime || runtime.phase === "idle") return;
+    if (this.isSegmentQueuedOrActive(runtime, segmentId)) {
+      throw new Error("该段落正在配音队列中，请等待完成或取消排队后再编辑");
+    }
+  }
+
+  private assertProjectStructuralMutable(projectId: string) {
+    const runtime = this.queueRuntimes[projectId];
+    if (!runtime || runtime.phase === "idle") return;
+    throw new Error("当前项目正在配音中，请等待完成或停止队列后再修改项目结构");
+  }
+
+  private queueToDto(runtime: FixtureQueueRuntime): ProjectRenderQueueState {
+    const items: RenderQueueItem[] = [];
+    if (runtime.activeTts) {
+      items.push({
+        segmentId: runtime.activeTts.seg.id,
+        speaker: runtime.activeTts.seg.speaker,
+        previewText: runtime.activeTts.previewText,
+        stage: "tts",
+        status: "synthesizing",
+        startedAtMs: runtime.activeTts.startedAtMs,
+        cancellable: false,
+      });
+    }
+    if (runtime.activeAlign) {
+      items.push({
+        segmentId: runtime.activeAlign.segmentId,
+        speaker: runtime.activeAlign.speaker,
+        previewText: runtime.activeAlign.previewText,
+        stage: "align",
+        status: "aligning",
+        startedAtMs: runtime.activeAlign.startedAtMs,
+        cancellable: false,
+      });
+    }
+
+    const pushTtsQueued = () => {
+      for (const q of runtime.ttsQueue) {
+        items.push({
+          segmentId: q.seg.id,
+          speaker: q.seg.speaker,
+          previewText: q.previewText,
+          stage: "tts",
+          status: "queued",
+          startedAtMs: null,
+          cancellable: true,
+        });
+      }
+    };
+    const pushAlignQueued = () => {
+      for (const q of runtime.alignQueue) {
+        items.push({
+          segmentId: q.segmentId,
+          speaker: q.speaker,
+          previewText: q.previewText,
+          stage: "align",
+          status: "queued",
+          startedAtMs: null,
+          cancellable: false,
+        });
+      }
+    };
+
+    if (runtime.phase === "aligning" || runtime.phase === "stopping") {
+      pushAlignQueued();
+      pushTtsQueued();
+    } else {
+      pushTtsQueued();
+      pushAlignQueued();
+    }
+
+    return {
+      projectID: runtime.projectID,
+      generation: runtime.generation,
+      phase: runtime.phase,
+      items,
+      completedTtsCount: runtime.completedTtsCount,
+      totalPlannedCount: runtime.totalPlannedCount,
+      lastError: runtime.lastError,
+    };
+  }
+
+  private insertTtsBucketed(runtime: FixtureQueueRuntime, item: QueuedFixtureTtsItem) {
+    if (runtime.phase === "aligning") {
+      runtime.ttsQueue.push(item);
+      return;
+    }
+    for (let i = runtime.ttsQueue.length - 1; i >= 0; i -= 1) {
+      if (
+        runtime.ttsQueue[i].checkpointKey === item.checkpointKey &&
+        runtime.ttsQueue[i].seg.speaker === item.seg.speaker
+      ) {
+        runtime.ttsQueue.splice(i + 1, 0, item);
+        return;
+      }
+    }
+    for (let i = runtime.ttsQueue.length - 1; i >= 0; i -= 1) {
+      if (runtime.ttsQueue[i].checkpointKey === item.checkpointKey) {
+        runtime.ttsQueue.splice(i + 1, 0, item);
+        return;
+      }
+    }
+    if (runtime.activeTts && runtime.activeTts.checkpointKey === item.checkpointKey) {
+      runtime.ttsQueue.unshift(item);
+      return;
+    }
+    runtime.ttsQueue.push(item);
+  }
+
+  private finishFixtureProject(projectId: string, stoppedByUser: boolean): ProjectRenderQueueState {
+    this.queueProjectOrder = this.queueProjectOrder.filter((id) => id !== projectId);
+    const runtime = this.getOrCreateQueueRuntime(projectId);
+    runtime.phase = "idle";
+    runtime.stopRequested = false;
+    const dto = this.queueToDto(runtime);
+    this.emitRenderEvent({ type: "queueUpdated", state: dto });
+    this.emitRenderEvent({
+      type: "runCompleted",
+      projectID: projectId,
+      generation: runtime.generation,
+      skippedUnmappedSpeakers: [...runtime.skippedUnmappedSpeakers],
+      stoppedByUser,
+      error: runtime.lastError,
+    });
+    return dto;
+  }
+
+  private scheduleNextQueueStep() {
+    if (this.queueInFlight) return;
+
+    while (this.queueProjectOrder.length > 0) {
+      const projectId = this.queueProjectOrder[0];
+      const runtime = this.queueRuntimes[projectId];
+      if (!runtime) {
+        this.queueProjectOrder.shift();
+        continue;
+      }
+
+      if (runtime.phase === "idle") {
+        this.queueProjectOrder.shift();
+      } else if (runtime.phase === "synthesizing") {
+        const nextTts = runtime.ttsQueue.shift();
+        if (nextTts) {
+          this.dispatchFixtureTts(projectId, nextTts);
+          return;
+        }
+        const nextAlign = runtime.alignQueue.shift();
+        if (nextAlign) {
+          runtime.phase = "aligning";
+          this.dispatchFixtureAlign(projectId, nextAlign);
+          return;
+        }
+        this.finishFixtureProject(projectId, runtime.stopRequested);
+      } else if (runtime.phase === "aligning") {
+        const nextAlign = runtime.alignQueue.shift();
+        if (nextAlign) {
+          this.dispatchFixtureAlign(projectId, nextAlign);
+          return;
+        }
+        if (!runtime.stopRequested && runtime.ttsQueue.length > 0) {
+          runtime.phase = "synthesizing";
+          const nextTts = runtime.ttsQueue.shift()!;
+          this.dispatchFixtureTts(projectId, nextTts);
+          return;
+        }
+        this.finishFixtureProject(projectId, runtime.stopRequested);
+      } else if (runtime.phase === "stopping") {
+        const nextAlign = runtime.alignQueue.shift();
+        if (nextAlign) {
+          this.dispatchFixtureAlign(projectId, nextAlign);
+          return;
+        }
+        this.finishFixtureProject(projectId, true);
+      }
+    }
+  }
+
+  private dispatchFixtureTts(projectId: string, queued: QueuedFixtureTtsItem) {
+    const runtime = this.getOrCreateQueueRuntime(projectId);
+    runtime.activeTts = { ...queued, startedAtMs: Date.now() };
+    const generation = runtime.generation;
+    this.emitRenderEvent({ type: "queueUpdated", state: this.queueToDto(runtime) });
+
+    this.queueInFlight = true;
+    const delayMs = readFixtureQueueDelayMs();
+    void yieldFixtureStep(delayMs).then(() => {
+      this.queueInFlight = false;
+      const rt = this.queueRuntimes[projectId];
+      if (!rt || rt.generation !== generation) {
+        this.scheduleNextQueueStep();
+        return;
+      }
+      const active = rt.activeTts;
+      rt.activeTts = null;
+
+      const proj = this.projects[projectId];
+      if (proj && active) {
+        const entry = (proj.manifest[active.seg.id] ??= {
+          selectedTakeId: null,
+          takes: [],
+          alignedWordsByTakeId: {},
+          peaksByTakeId: {},
+        });
+        const nextId = `take-${String(entry.takes.length + 1).padStart(2, "0")}`;
+        const modelID =
+          active.checkpointKey === "base_tts"
+            ? "qwen3_tts_1_7b_base_q8_0"
+            : "qwen3_tts_1_7b_customvoice_q8_0";
+        entry.takes.push({
+          id: nextId,
+          audioFile: `takes/${active.seg.id}/${nextId}.wav`,
+          alignFile: null,
+          durationMs: 3200,
+          source: {
+            synthesized: {
+              modelID,
+              voiceID: active.voiceId,
+              seed: 1000 + active.seg.index * 37 + entry.takes.length,
+              metrics: { wallMs: 380, audioDurationMs: 3200, rtf: 0.11 },
+            },
+          },
+          contentFingerprint: active.synthesisFingerprint,
+          qcWarnings: [],
+          createdAt: new Date().toISOString(),
+        });
+        entry.selectedTakeId = nextId;
+        entry.peaksByTakeId[nextId] = makePeaks(active.seg.index + entry.takes.length);
+        proj.config.updatedAt = new Date().toISOString();
+
+        rt.completedTtsCount += 1;
+        const hasAligner = this.models.some(
+          (m) => m.family === "qwen3_forced_aligner" && m.isInstalled,
+        );
+        if (hasAligner) {
+          rt.alignQueue.push({
+            segmentId: active.seg.id,
+            takeId: nextId,
+            speaker: active.seg.speaker,
+            previewText: active.previewText,
+          });
+        }
+        if (rt.stopRequested) {
+          rt.phase = "stopping";
+        }
+        this.emitRenderEvent({
+          type: "snapshotUpdated",
+          projectID: projectId,
+          generation,
+          snapshot: this.buildSnapshot(proj, rt.skippedUnmappedSpeakers),
+        });
+      }
+      this.scheduleNextQueueStep();
+    });
+  }
+
+  private dispatchFixtureAlign(projectId: string, queued: QueuedFixtureAlignItem) {
+    const runtime = this.getOrCreateQueueRuntime(projectId);
+    runtime.activeAlign = { ...queued, startedAtMs: Date.now() };
+    const generation = runtime.generation;
+    this.emitRenderEvent({ type: "queueUpdated", state: this.queueToDto(runtime) });
+
+    this.queueInFlight = true;
+    const delayMs = readFixtureQueueDelayMs();
+    void yieldFixtureStep(delayMs).then(() => {
+      this.queueInFlight = false;
+      const rt = this.queueRuntimes[projectId];
+      if (!rt || rt.generation !== generation) {
+        this.scheduleNextQueueStep();
+        return;
+      }
+      const active = rt.activeAlign;
+      rt.activeAlign = null;
+
+      const proj = this.projects[projectId];
+      if (proj && active) {
+        const entry = proj.manifest[active.segmentId];
+        const take = entry?.takes.find((t) => t.id === active.takeId);
+        if (entry && take) {
+          take.alignFile = `takes/${active.segmentId}/${active.takeId}.align.json`;
+          const parsed = parseScriptMarkdown(
+            proj.rawScript,
+            proj.config.defaultSpeaker,
+            this.settings.pronunciation,
+            proj.config.pronunciation,
+          );
+          const seg = parsed.segments.find((s) => s.id === active.segmentId);
+          entry.alignedWordsByTakeId[active.takeId] = buildFixtureAlignedWords(
+            seg?.pronunciation.displayText ?? active.previewText,
+            take.durationMs,
+          );
+          proj.config.updatedAt = new Date().toISOString();
+          this.emitRenderEvent({
+            type: "snapshotUpdated",
+            projectID: projectId,
+            generation,
+            snapshot: this.buildSnapshot(proj, rt.skippedUnmappedSpeakers),
+          });
+        }
+      }
+      this.scheduleNextQueueStep();
+    });
+  }
+
+  async enqueueRender(projectId: string, mode: RenderEnqueueMode): Promise<EnqueueRenderResult> {
     const proj = this.projects[projectId];
+    const runtime = this.getOrCreateQueueRuntime(projectId);
+
+    if (runtime.phase !== "idle") {
+      if (mode.mode === "batchIncremental") {
+        throw new Error("当前项目正在配音中，请等待完成或停止队列");
+      }
+      if (runtime.phase === "stopping") {
+        throw new Error("当前队列正在停止中，请等待对齐完成后再试");
+      }
+      if (this.isSegmentQueuedOrActive(runtime, mode.segmentId)) {
+        throw new Error("该段落已在配音队列中");
+      }
+    }
+
     const parsed = parseScriptMarkdown(
       proj.rawScript,
       proj.config.defaultSpeaker,
@@ -2062,46 +2550,17 @@ class BrowserFixtureBackend implements TakeOneBackend {
     );
     const skippedUnmappedSpeakers: string[] = [];
     const skippedSet = new Set<string>();
+    const pending: QueuedFixtureTtsItem[] = [];
 
-    const synthSegment = (seg: ParsedFixtureSegment) => {
-      const resolved = this.resolveSegmentVoice(proj.config, seg)!;
-      const entry = (proj.manifest[seg.id] ??= {
-        selectedTakeId: null,
-        takes: [],
-        alignedWordsByTakeId: {},
-        peaksByTakeId: {},
-      });
-      const nextId = `take-${String(entry.takes.length + 1).padStart(2, "0")}`;
-      const modelID =
-        "cloned" in resolved.voice.source
-          ? "qwen3_tts_1_7b_base_q8_0"
-          : "qwen3_tts_1_7b_customvoice_q8_0";
-      entry.takes.push({
-        id: nextId,
-        audioFile: `takes/${seg.id}/${nextId}.wav`,
-        durationMs: 3200,
-        source: {
-          synthesized: {
-            modelID,
-            voiceID: resolved.voice.id,
-            seed: 1000 + seg.index * 37 + entry.takes.length,
-            metrics: { wallMs: 380, audioDurationMs: 3200, rtf: 0.11 },
-          },
-        },
-        contentFingerprint: resolved.synthesisFingerprint,
-        qcWarnings: [],
-        createdAt: new Date().toISOString(),
-      });
-      entry.selectedTakeId = nextId;
-      entry.peaksByTakeId[nextId] = makePeaks(seg.index + entry.takes.length);
-    };
-
-    if (onlySegmentId) {
-      const seg = parsed.segments.find((s) => s.id === onlySegmentId);
-      if (!seg) throw new Error(`找不到段落 ${onlySegmentId}`);
+    const tryPushSegment = (seg: ParsedFixtureSegment, forceRetake: boolean, singleMode: boolean) => {
       const resolved = this.resolveSegmentVoice(proj.config, seg);
       if (!resolved) {
-        throw new Error(`角色 @${seg.speaker} 尚未绑定音色`);
+        if (singleMode) throw new Error(`角色 @${seg.speaker} 尚未绑定音色`);
+        if (!skippedSet.has(seg.speaker)) {
+          skippedSet.add(seg.speaker);
+          skippedUnmappedSpeakers.push(seg.speaker);
+        }
+        return;
       }
       const entry = proj.manifest[seg.id];
       const selected = entry?.selectedTakeId
@@ -2113,38 +2572,151 @@ class BrowserFixtureBackend implements TakeOneBackend {
         ("recordedOriginal" in selected.source ||
           selected.source.synthesized.voiceID === resolved.voice.id);
       if (forceRetake || !upToDate) {
-        synthSegment(seg);
+        const checkpointKey = "cloned" in resolved.voice.source ? "base_tts" : "custom_voice_tts";
+        pending.push({
+          seg,
+          checkpointKey,
+          voiceId: resolved.voice.id,
+          effectiveSpeed: resolved.effectiveSpeed,
+          synthesisFingerprint: resolved.synthesisFingerprint,
+          previewText: previewTextFor(seg.pronunciation.displayText),
+        });
       }
+    };
+
+    if (mode.mode === "singleSegment") {
+      const seg = parsed.segments.find((s) => s.id === mode.segmentId);
+      if (!seg) throw new Error(`找不到段落 ${mode.segmentId}`);
+      tryPushSegment(seg, mode.forceRetake, true);
     } else {
       for (const seg of parsed.segments) {
-        const resolved = this.resolveSegmentVoice(proj.config, seg);
-        if (!resolved) {
-          if (!skippedSet.has(seg.speaker)) {
-            skippedSet.add(seg.speaker);
-            skippedUnmappedSpeakers.push(seg.speaker);
-          }
-          continue;
-        }
-        const entry = proj.manifest[seg.id];
-        const selected = entry?.selectedTakeId
-          ? entry.takes.find((t) => t.id === entry.selectedTakeId) ?? null
-          : null;
-        const upToDate =
-          selected &&
-          selected.contentFingerprint === resolved.synthesisFingerprint &&
-          ("recordedOriginal" in selected.source ||
-            selected.source.synthesized.voiceID === resolved.voice.id);
-        if (forceRetake || !upToDate) {
-          synthSegment(seg);
-        }
+        tryPushSegment(seg, false, false);
       }
     }
 
-    proj.config.updatedAt = new Date().toISOString();
-    return this.buildSnapshot(proj, skippedUnmappedSpeakers);
+    const checkpointOrder: string[] = [];
+    const checkpointSpeakers = new Map<string, string[]>();
+    const buckets = new Map<string, QueuedFixtureTtsItem[]>();
+    for (const task of pending) {
+      if (!checkpointSpeakers.has(task.checkpointKey)) {
+        checkpointOrder.push(task.checkpointKey);
+        checkpointSpeakers.set(task.checkpointKey, []);
+      }
+      const speakers = checkpointSpeakers.get(task.checkpointKey)!;
+      if (!speakers.includes(task.seg.speaker)) {
+        speakers.push(task.seg.speaker);
+      }
+      const key = `${task.checkpointKey}\n${task.seg.speaker}`;
+      const list = buckets.get(key) ?? [];
+      list.push(task);
+      buckets.set(key, list);
+    }
+    const orderedTasks: QueuedFixtureTtsItem[] = [];
+    for (const ck of checkpointOrder) {
+      for (const sp of checkpointSpeakers.get(ck) ?? []) {
+        orderedTasks.push(...(buckets.get(`${ck}\n${sp}`) ?? []));
+      }
+    }
+
+    if (orderedTasks.length === 0) {
+      return {
+        queue: this.queueToDto(runtime),
+        enqueuedSegmentIds: [],
+        skippedUnmappedSpeakers,
+      };
+    }
+
+    const enqueuedSegmentIds = orderedTasks.map((t) => t.seg.id);
+    const wasIdle = runtime.phase === "idle";
+    if (wasIdle) {
+      runtime.generation += 1;
+      runtime.phase = "synthesizing";
+      runtime.ttsQueue = [...orderedTasks];
+      runtime.activeTts = null;
+      runtime.alignQueue = [];
+      runtime.activeAlign = null;
+      runtime.completedTtsCount = 0;
+      runtime.totalPlannedCount = orderedTasks.length;
+      runtime.skippedUnmappedSpeakers = [...skippedUnmappedSpeakers];
+      runtime.stopRequested = false;
+      runtime.lastError = null;
+      if (!this.queueProjectOrder.includes(projectId)) {
+        this.queueProjectOrder.push(projectId);
+      }
+    } else {
+      runtime.totalPlannedCount += orderedTasks.length;
+      for (const task of orderedTasks) {
+        this.insertTtsBucketed(runtime, task);
+      }
+    }
+
+    this.emitRenderEvent({ type: "queueUpdated", state: this.queueToDto(runtime) });
+    this.scheduleNextQueueStep();
+
+    return {
+      queue: this.queueToDto(runtime),
+      enqueuedSegmentIds,
+      skippedUnmappedSpeakers,
+    };
+  }
+
+  async cancelQueuedSegment(projectId: string, segmentId: string): Promise<ProjectRenderQueueState> {
+    const runtime = this.queueRuntimes[projectId];
+    if (!runtime) {
+      throw new Error("该段落当前不在排队中");
+    }
+    const idx = runtime.ttsQueue.findIndex((item) => item.seg.id === segmentId);
+    if (idx !== -1) {
+      runtime.ttsQueue.splice(idx, 1);
+      runtime.totalPlannedCount = Math.max(0, runtime.totalPlannedCount - 1);
+      if (!this.hasQueueWork(runtime)) {
+        const dto = this.finishFixtureProject(projectId, true);
+        this.scheduleNextQueueStep();
+        return dto;
+      }
+      const dto = this.queueToDto(runtime);
+      this.emitRenderEvent({ type: "queueUpdated", state: dto });
+      return dto;
+    }
+    if (this.isSegmentActiveOrAligning(runtime, segmentId)) {
+      throw new Error("当前段落正在合成或待对齐，请使用停止队列");
+    }
+    throw new Error("该段落当前不在排队中");
+  }
+
+  async stopRenderQueue(projectId: string): Promise<ProjectRenderQueueState> {
+    const runtime = this.queueRuntimes[projectId];
+    if (!runtime || runtime.phase === "idle") {
+      return this.queueToDto(this.getOrCreateQueueRuntime(projectId));
+    }
+    const dropped = runtime.ttsQueue.length;
+    runtime.ttsQueue = [];
+    runtime.totalPlannedCount = Math.max(0, runtime.totalPlannedCount - dropped);
+    runtime.stopRequested = true;
+    runtime.phase = "stopping";
+    if (!this.hasQueueWork(runtime)) {
+      const dto = this.finishFixtureProject(projectId, true);
+      this.scheduleNextQueueStep();
+      return dto;
+    }
+    const dto = this.queueToDto(runtime);
+    this.emitRenderEvent({ type: "queueUpdated", state: dto });
+    return dto;
+  }
+
+  async getRenderQueueState(projectId: string): Promise<ProjectRenderQueueState> {
+    return this.queueToDto(this.getOrCreateQueueRuntime(projectId));
+  }
+
+  subscribeRenderEvents(handler: (event: RenderQueueEvent) => void): () => void {
+    this.renderListeners.add(handler);
+    return () => {
+      this.renderListeners.delete(handler);
+    };
   }
 
   async exportProject(projectId: string): Promise<ExportResult> {
+    this.assertProjectStructuralMutable(projectId);
     const proj = this.projects[projectId];
     const snap = this.buildSnapshot(proj);
     proj.masterWavPath = `${proj.projectDirectory}/export/master.wav`;

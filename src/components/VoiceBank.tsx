@@ -3,13 +3,11 @@ import {
   FileAudio,
   Loader2,
   Mic,
-  Moon,
   Pause,
   Play,
   Plus,
   Search,
   Sparkles,
-  Sun,
   Trash2,
   Upload,
   Wand2,
@@ -18,12 +16,10 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { analyzePronunciationLocal, isTauriRuntime } from "../api/backend";
 import type {
-  AppearanceMode,
   AudioImportInspection,
   CustomVoiceId,
   ModelInventoryEntry,
   PronunciationConfig,
-  ThemeAccent,
   VoiceAuditionResult,
   VoiceDesignAuditionResult,
   VoiceProfile,
@@ -35,12 +31,8 @@ interface VoiceBankProps {
   voices: VoiceProfile[];
   models: ModelInventoryEntry[];
   pronunciation: PronunciationConfig;
-  accent: ThemeAccent;
-  appearance: AppearanceMode;
   settingsOpen: boolean;
   auditionsByVoice: Record<string, VoiceAuditionResult>;
-  onChangeAccent: (a: ThemeAccent) => void;
-  onToggleAppearance: () => void;
   onOpenModelsSettings: () => void;
   onAudition: (voiceId: string, text: string) => Promise<VoiceAuditionResult | undefined>;
   onAuditionDesign: (params: {
@@ -154,12 +146,8 @@ export function VoiceBank({
   voices,
   models,
   pronunciation,
-  accent,
-  appearance,
   settingsOpen,
   auditionsByVoice,
-  onChangeAccent,
-  onToggleAppearance,
   onOpenModelsSettings,
   onAudition,
   onAuditionDesign,
@@ -710,7 +698,7 @@ export function VoiceBank({
       <div className="topbar" data-tauri-drag-region>
         <div className="topbar-title-group">
           <div className="topbar-title">全局音色库</div>
-          <div className="topbar-subtitle">{voices.length} 个可用音色 · 卡片直点试听，点击卡片查看详情与配音试听</div>
+          <div className="topbar-subtitle">{voices.length} 个可用音色</div>
         </div>
         <div className="topbar-actions">
           <button
@@ -733,17 +721,6 @@ export function VoiceBank({
           </button>
           <button className="btn-secondary" onClick={() => setAddModal("preset")}>
             <Plus size={12} /> 预设音色
-          </button>
-          <div className="accent-swatch-pill">
-            <button className={`accent-dot-btn ${accent === "bear" ? "active" : ""}`} onClick={() => onChangeAccent("bear")} title="Bear 朱红">
-              <span className="accent-dot" style={{ background: appearance === "dark" ? "#EE645B" : "#D6453D" }} />
-            </button>
-            <button className={`accent-dot-btn ${accent === "things" ? "active" : ""}`} onClick={() => onChangeAccent("things")} title="Things 蔚蓝">
-              <span className="accent-dot" style={{ background: appearance === "dark" ? "#4E93FF" : "#2272E5" }} />
-            </button>
-          </div>
-          <button className="btn-icon" onClick={onToggleAppearance} title="切换浅色 / 深色">
-            {appearance === "dark" ? <Sun size={13} /> : <Moon size={13} />}
           </button>
         </div>
       </div>

@@ -1,14 +1,16 @@
 import { listen } from "@tauri-apps/api/event";
 import { Plus, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { backend, isTauriRuntime } from "./api/backend";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { VoiceBank } from "./components/VoiceBank";
 import { Workbench } from "./components/Workbench";
+import { renderQueueReducer, type RenderQueueMap } from "./state/renderQueueReducer";
 import type {
   AppearanceMode,
   BootstrapPayload,
+  RenderEnqueueMode,
   SettingsTab,
   ThemeAccent,
   VoiceAuditionResult,
@@ -30,8 +32,15 @@ export function App() {
   const [newProjectScript, setNewProjectScript] = useState(
     "# 开场\n[@旁白] 欢迎来到本期视频，今天我们来实测 TakeOne 本地配音工作台。\n",
   );
-  const [isRendering, setIsRendering] = useState(false);
-  const [renderingSegId, setRenderingSegId] = useState<string | null>(null);
+  const [queueByProject, dispatchQueue] = useReducer(
+    renderQueueReducer,
+    undefined,
+    (): RenderQueueMap => new Map(),
+  );
+  const selectedProjectIdRef = useRef<string | null>(selectedProjectId);
+  selectedProjectIdRef.current = selectedProjectId;
+  const queueByProjectRef = useRef<RenderQueueMap>(queueByProject);
+  queueByProjectRef.current = queueByProject;
   const [auditionsByVoice, setAuditionsByVoice] = useState<Record<string, VoiceAuditionResult>>({});
   const [downloadProgress, setDownloadProgress] = useState<Record<string, number>>({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -63,8 +72,12 @@ export function App() {
 
       setSelectedProjectId(targetId);
       if (targetId) {
-        const snap = await backend.loadProjectSnapshot(targetId);
+        const [snap, queueState] = await Promise.all([
+          backend.loadProjectSnapshot(targetId),
+          backend.getRenderQueueState(targetId),
+        ]);
         setSnapshot(snap);
+        dispatchQueue({ type: "QUEUE_UPDATED", state: queueState });
       } else {
         setSnapshot(null);
       }
@@ -85,21 +98,38 @@ export function App() {
     root.dataset.tauri = isTauriRuntime() && bootstrap?.platform === "macos" ? "true" : "false";
   }, [accent, appearance, bootstrap?.platform]);
 
+  const refreshProjectsList = useCallback(async () => {
+    const data = await backend.getBootstrapState();
+    setBootstrap(data);
+  }, []);
+
   // Listen to native Rust file watcher & model download progress events when running in Tauri
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    let cancelled = false;
     let unlistenFiles: (() => void) | null = null;
     let unlistenProgress: (() => void) | null = null;
     void listen("project-files-changed", () => {
-      if (selectedProjectId) {
-        void backend.loadProjectSnapshot(selectedProjectId).then(setSnapshot).catch(() => {});
+      if (cancelled) return;
+      const pid = selectedProjectIdRef.current;
+      if (pid) {
+        void backend
+          .loadProjectSnapshot(pid)
+          .then((snap) => {
+            if (!cancelled && selectedProjectIdRef.current === pid) {
+              setSnapshot(snap);
+            }
+          })
+          .catch(() => {});
       }
     }).then((fn) => {
-      unlistenFiles = fn;
+      if (cancelled) fn();
+      else unlistenFiles = fn;
     });
     void listen<{ packageId: string; downloadedBytes: number; totalBytes?: number | null }>(
       "model-download-progress",
       (ev) => {
+        if (cancelled) return;
         const { packageId, downloadedBytes, totalBytes } = ev.payload;
         const pct =
           totalBytes && totalBytes > 0
@@ -108,26 +138,59 @@ export function App() {
         setDownloadProgress((prev) => ({ ...prev, [packageId]: pct }));
       },
     ).then((fn) => {
-      unlistenProgress = fn;
+      if (cancelled) fn();
+      else unlistenProgress = fn;
     });
     return () => {
+      cancelled = true;
       unlistenFiles?.();
       unlistenProgress?.();
     };
-  }, [selectedProjectId]);
-
-  const refreshProjectsList = useCallback(async () => {
-    const data = await backend.getBootstrapState();
-    setBootstrap(data);
   }, []);
+
+  useEffect(() => {
+    return backend.subscribeRenderEvents((ev) => {
+      if (ev.type === "queueUpdated") {
+        dispatchQueue({ type: "QUEUE_UPDATED", state: ev.state });
+      } else if (ev.type === "snapshotUpdated") {
+        if (ev.projectID === selectedProjectIdRef.current) {
+          const currentQueue = queueByProjectRef.current.get(ev.projectID);
+          if (!currentQueue || ev.generation >= currentQueue.generation) {
+            setSnapshot(ev.snapshot);
+          }
+        }
+      } else if (ev.type === "runCompleted") {
+        dispatchQueue({
+          type: "RUN_COMPLETED",
+          projectID: ev.projectID,
+          generation: ev.generation,
+          error: ev.error,
+        });
+        void refreshProjectsList().catch(() => {});
+        if (ev.projectID === selectedProjectIdRef.current) {
+          if (ev.error) {
+            setErrorMessage(ev.error);
+          } else if (ev.skippedUnmappedSpeakers.length > 0) {
+            setNoticeMessage(
+              `已跳过未绑定音色的角色：${ev.skippedUnmappedSpeakers.join("、")}`,
+            );
+          }
+        }
+      }
+    });
+  }, [refreshProjectsList]);
 
   const handleSelectProject = useCallback(async (id: string) => {
     setActiveSection("projects");
     setSelectedProjectId(id);
     setNoticeMessage(null);
     try {
-      const snap = await backend.loadProjectSnapshot(id);
+      const [snap, queueState] = await Promise.all([
+        backend.loadProjectSnapshot(id),
+        backend.getRenderQueueState(id),
+      ]);
       setSnapshot(snap);
+      dispatchQueue({ type: "QUEUE_UPDATED", state: queueState });
     } catch (err) {
       setErrorMessage(String(err));
     }
@@ -149,27 +212,52 @@ export function App() {
   const handleRender = useCallback(
     async (onlySegmentId: string | null, forceRetake: boolean) => {
       if (!selectedProjectId) return;
-      setIsRendering(true);
-      setRenderingSegId(onlySegmentId);
       setErrorMessage(null);
       setNoticeMessage(null);
       try {
-        const snap = await backend.renderProject(selectedProjectId, onlySegmentId, forceRetake);
-        setSnapshot(snap);
-        await refreshProjectsList();
-        if (snap.skippedUnmappedSpeakers && snap.skippedUnmappedSpeakers.length > 0) {
+        const mode: RenderEnqueueMode = onlySegmentId
+          ? { mode: "singleSegment", segmentId: onlySegmentId, forceRetake }
+          : { mode: "batchIncremental" };
+        const res = await backend.enqueueRender(selectedProjectId, mode);
+        dispatchQueue({ type: "QUEUE_UPDATED", state: res.queue });
+        if (res.enqueuedSegmentIds.length === 0 && res.skippedUnmappedSpeakers.length > 0) {
           setNoticeMessage(
-            `已跳过未绑定音色的角色：${snap.skippedUnmappedSpeakers.join("、")}`,
+            `已跳过未绑定音色的角色：${res.skippedUnmappedSpeakers.join("、")}`,
           );
         }
       } catch (err) {
         setErrorMessage(String(err));
-      } finally {
-        setIsRendering(false);
-        setRenderingSegId(null);
       }
     },
-    [selectedProjectId, refreshProjectsList],
+    [selectedProjectId],
+  );
+
+  const handleCancelQueuedSegment = useCallback(
+    async (segmentId: string) => {
+      if (!selectedProjectId) return;
+      try {
+        const nextQueue = await backend.cancelQueuedSegment(selectedProjectId, segmentId);
+        dispatchQueue({ type: "QUEUE_UPDATED", state: nextQueue });
+      } catch (err) {
+        setErrorMessage(String(err));
+      }
+    },
+    [selectedProjectId],
+  );
+
+  const handleStopRenderQueue = useCallback(async () => {
+    if (!selectedProjectId) return;
+    try {
+      const nextQueue = await backend.stopRenderQueue(selectedProjectId);
+      dispatchQueue({ type: "QUEUE_UPDATED", state: nextQueue });
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  }, [selectedProjectId]);
+
+  const hasAlignerModel = useMemo(
+    () => bootstrap?.models.some((m) => m.family === "qwen3_forced_aligner" && m.isInstalled) ?? false,
+    [bootstrap?.models],
   );
 
   // Global desktop shortcuts: ⌘, (settings), ⌘⇧L (dark/light), ⌥⌘I (inspector), ⌘N (new project), ⌘R (refresh), ⌘⇧R (incremental render)
@@ -264,12 +352,8 @@ export function App() {
             voices={bootstrap.voices}
             models={bootstrap.models}
             pronunciation={bootstrap.settings.pronunciation}
-            accent={accent}
-            appearance={appearance}
             settingsOpen={settingsOpen}
             auditionsByVoice={auditionsByVoice}
-            onChangeAccent={handleChangeAccent}
-            onToggleAppearance={handleToggleAppearance}
             onOpenModelsSettings={() => {
               setSettingsInitialTab("models");
               setSettingsOpen(true);
@@ -319,13 +403,9 @@ export function App() {
             snapshot={snapshot}
             voices={bootstrap.voices}
             globalAutoRules={bootstrap.settings.pronunciation.autoRules}
-            accent={accent}
-            appearance={appearance}
             inspectorOpen={inspectorOpen}
-            isRendering={isRendering}
-            renderingSegId={renderingSegId}
-            onChangeAccent={handleChangeAccent}
-            onToggleAppearance={handleToggleAppearance}
+            projectQueue={selectedProjectId ? queueByProject.get(selectedProjectId) : undefined}
+            hasAlignerModel={hasAlignerModel}
             onToggleInspector={() => setInspectorOpen((v) => !v)}
             onSaveRawScript={async (raw) => {
               const snap = await runSafe(() => backend.saveRawScript(snapshot.config.id, raw));
@@ -482,6 +562,8 @@ export function App() {
               await refreshProjectsList();
             }}
             onRender={handleRender}
+            onCancelQueuedSegment={handleCancelQueuedSegment}
+            onStopRenderQueue={handleStopRenderQueue}
             onExport={(stemMode, mastering) => backend.exportProject(snapshot.config.id, stemMode, mastering)}
             onReadAudioDataUrl={(audioPath) => backend.readAudioDataUrl(audioPath)}
             onRevealPath={(path) => backend.revealPath(path)}
