@@ -29,6 +29,7 @@ import type {
   TakeOneSettings,
   TakeRecord,
   VoiceAuditionResult,
+  VoiceDesignAuditionResult,
   VoiceProfile,
   WorkbenchSnapshot,
 } from "../types/takeone";
@@ -129,6 +130,8 @@ export interface TakeOneBackend {
     referenceText: string;
     trimStartMs?: number | null;
     trimEndMs?: number | null;
+    designInstruct?: string | null;
+    language?: string | null;
   }): Promise<VoiceProfile>;
   inspectAudioFile(audioPath: string): Promise<AudioImportInspection>;
   inspectVoiceReference(voiceId: string): Promise<AudioImportInspection>;
@@ -137,18 +140,12 @@ export interface TakeOneBackend {
     trimStartMs?: number | null,
     trimEndMs?: number | null,
   ): Promise<string>;
-  addDesignedVoice(params: {
-    id: string;
-    displayName: string;
+  auditionVoiceDesign(params: {
     instruct: string;
-  }): Promise<VoiceProfile>;
-  freezeDesignedVoice(params: {
-    sourceId: string;
-    newId: string;
-    displayName: string;
-    sampleAudioPath: string;
-    referenceText: string;
-  }): Promise<VoiceProfile>;
+    text: string;
+    language?: string | null;
+    speed?: number | null;
+  }): Promise<VoiceDesignAuditionResult>;
   deleteVoice(voiceId: string): Promise<void>;
   synthesizeVoiceAudition(voiceId: string, text: string): Promise<VoiceAuditionResult>;
   updatePronunciationRules(autoRules: PronunciationAutoRules): Promise<TakeOneSettings>;
@@ -327,6 +324,8 @@ class TauriBackend implements TakeOneBackend {
     referenceText: string;
     trimStartMs?: number | null;
     trimEndMs?: number | null;
+    designInstruct?: string | null;
+    language?: string | null;
   }) {
     return invoke<VoiceProfile>("add_cloned_voice", params);
   }
@@ -339,17 +338,13 @@ class TauriBackend implements TakeOneBackend {
   transcribeAudioFile(audioPath: string, trimStartMs?: number | null, trimEndMs?: number | null) {
     return invoke<string>("transcribe_audio_file", { audioPath, trimStartMs, trimEndMs });
   }
-  addDesignedVoice(params: { id: string; displayName: string; instruct: string }) {
-    return invoke<VoiceProfile>("add_designed_voice", params);
-  }
-  freezeDesignedVoice(params: {
-    sourceId: string;
-    newId: string;
-    displayName: string;
-    sampleAudioPath: string;
-    referenceText: string;
+  auditionVoiceDesign(params: {
+    instruct: string;
+    text: string;
+    language?: string | null;
+    speed?: number | null;
   }) {
-    return invoke<VoiceProfile>("freeze_designed_voice", params);
+    return invoke<VoiceDesignAuditionResult>("audition_voice_design", params);
   }
   deleteVoice(voiceId: string) {
     return invoke<void>("delete_voice", { voiceId });
@@ -767,13 +762,7 @@ function effectiveInstructForVoice(
   if ("cloned" in voice.source) {
     return null;
   }
-  if ("preset" in voice.source) {
-    return cleanOverride ?? (voice.source.preset.defaultInstruct?.trim() || null);
-  }
-  const base = voice.source.designed.instruct.trim();
-  if (cleanOverride && base) return `${base}，${cleanOverride}`;
-  if (cleanOverride) return cleanOverride;
-  return base || null;
+  return cleanOverride ?? (voice.source.preset.defaultInstruct?.trim() || null);
 }
 
 function computeSynthesisFingerprint(
@@ -1204,8 +1193,11 @@ class BrowserFixtureBackend implements TakeOneBackend {
       id: "narrator-warm",
       displayName: "知性纪录片女声",
       source: {
-        designed: {
-          instruct: "温和克制、吐字清晰、略带磁性、语速平稳的中文纪实旁白女声",
+        cloned: {
+          referenceAudioFile: "refs/narrator-warm.wav",
+          referenceText: "温和克制、吐字清晰、略带磁性、语速平稳的中文纪实旁白试音样本。",
+          designInstruct: "温和克制、吐字清晰、略带磁性、语速平稳的中文纪实旁白女声",
+          frozenFromDesign: null,
         },
       },
       defaultSpeed: 1.0,
@@ -1227,7 +1219,23 @@ class BrowserFixtureBackend implements TakeOneBackend {
       createdAt: "2026-12-01T10:00:00Z",
       updatedAt: "2026-12-01T10:00:00Z",
     },
+    {
+      id: "ryan-narrator",
+      displayName: "Ryan · 沉稳男声",
+      source: {
+        preset: {
+          voiceID: "ryan",
+          defaultInstruct: "沉稳理性、节奏稳健",
+        },
+      },
+      defaultSpeed: 1.0,
+      language: "zh",
+      createdAt: "2026-12-01T10:00:00Z",
+      updatedAt: "2026-12-01T10:00:00Z",
+    },
   ];
+
+  private designSeq = 0;
 
   private projects: Record<string, FixtureProjectState>;
   private engineStatus: EngineStatus = {
@@ -2067,9 +2075,7 @@ class BrowserFixtureBackend implements TakeOneBackend {
       const modelID =
         "cloned" in resolved.voice.source
           ? "qwen3_tts_1_7b_base_q8_0"
-          : "preset" in resolved.voice.source
-            ? "qwen3_tts_1_7b_customvoice_q8_0"
-            : "qwen3_tts_1_7b_voicedesign_q8_0";
+          : "qwen3_tts_1_7b_customvoice_q8_0";
       entry.takes.push({
         id: nextId,
         audioFile: `takes/${seg.id}/${nextId}.wav`,
@@ -2176,6 +2182,10 @@ class BrowserFixtureBackend implements TakeOneBackend {
     displayName: string;
     sourceAudioPath: string;
     referenceText: string;
+    trimStartMs?: number | null;
+    trimEndMs?: number | null;
+    designInstruct?: string | null;
+    language?: string | null;
   }) {
     const v: VoiceProfile = {
       id: params.id,
@@ -2184,10 +2194,12 @@ class BrowserFixtureBackend implements TakeOneBackend {
         cloned: {
           referenceAudioFile: params.sourceAudioPath,
           referenceText: params.referenceText,
+          designInstruct: params.designInstruct?.trim() || null,
+          frozenFromDesign: null,
         },
       },
-      defaultSpeed: 1,
-      language: "zh",
+      defaultSpeed: 1.0,
+      language: params.language ?? "zh",
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -2195,44 +2207,46 @@ class BrowserFixtureBackend implements TakeOneBackend {
     return v;
   }
 
-  async addDesignedVoice(params: { id: string; displayName: string; instruct: string }) {
-    const v: VoiceProfile = {
-      id: params.id,
-      displayName: params.displayName,
-      source: { designed: { instruct: params.instruct } },
-      defaultSpeed: 1,
-      language: "zh",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+  async auditionVoiceDesign(params: {
+    instruct: string;
+    text: string;
+    language?: string | null;
+    speed?: number | null;
+  }): Promise<VoiceDesignAuditionResult> {
+    const cleanInstruct = params.instruct.trim();
+    if (!cleanInstruct) {
+      throw new Error("音色描述不能为空");
+    }
+    const cleanText = params.text.trim();
+    if (!cleanText) {
+      throw new Error("试听文本不能为空");
+    }
+    const hasVoiceDesign = this.models.some(
+      (m) => m.family === "qwen3_tts" && m.qwen3Variant === "voiceDesign" && m.isInstalled,
+    );
+    if (!hasVoiceDesign) {
+      throw new Error("未安装 Qwen3-TTS VoiceDesign 设计模型");
+    }
+    const analysis = analyzePronunciationLocal(cleanText, this.settings.pronunciation);
+    const speed =
+      params.speed != null && Number.isFinite(params.speed)
+        ? Math.min(2.0, Math.max(0.5, params.speed))
+        : 1.0;
+    this.designSeq += 1;
+    const seed = 3100 + this.designSeq;
+    const baseMs = Math.max(1400, analysis.spokenText.length * 140);
+    const durationMs = Math.round(baseMs / speed);
+    return {
+      instruct: cleanInstruct,
+      language: params.language?.trim() || null,
+      speed,
+      text: cleanText,
+      spokenText: analysis.spokenText,
+      audioPath: `/tmp/voice-design-${seed}.wav`,
+      durationMs,
+      waveformPeaks: makePeaks(seed, 72),
+      seed,
     };
-    this.voices.push(v);
-    return v;
-  }
-
-  async freezeDesignedVoice(params: {
-    sourceId: string;
-    newId: string;
-    displayName: string;
-    sampleAudioPath: string;
-    referenceText: string;
-  }) {
-    const v: VoiceProfile = {
-      id: params.newId,
-      displayName: params.displayName,
-      source: {
-        cloned: {
-          referenceAudioFile: params.sampleAudioPath,
-          referenceText: params.referenceText,
-          frozenFromDesign: params.sourceId,
-        },
-      },
-      defaultSpeed: 1,
-      language: "zh",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    this.voices.push(v);
-    return v;
   }
 
   async deleteVoice(voiceId: string) {

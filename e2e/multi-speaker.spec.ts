@@ -57,6 +57,12 @@ test.describe("Multi-speaker voiceover control", () => {
 
     await page.getByTestId("cast-voice-select").selectOption("narrator-warm");
     await expect(guestPill).toContainText("知性纪录片女声");
+    await expect(page.getByTestId("cast-instruct-input")).toHaveCount(0);
+    await expect(page.getByTestId("cast-instruct-cloned-note")).toContainText("克隆音色不支持情绪提示词");
+
+    await page.getByTestId("cast-voice-select").selectOption("ryan-narrator");
+    await expect(guestPill).toContainText("Ryan · 沉稳男声");
+    await expect(page.getByTestId("cast-instruct-input")).toBeVisible();
     await expect(page.getByTestId("segment-row-seg-002")).toContainText("已修改");
 
     await page.getByTestId("cast-speed-input").fill("1.12");

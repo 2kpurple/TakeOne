@@ -8,7 +8,6 @@ import {
   Play,
   Plus,
   Search,
-  Snowflake,
   Sparkles,
   Sun,
   Trash2,
@@ -22,29 +21,35 @@ import type {
   AppearanceMode,
   AudioImportInspection,
   CustomVoiceId,
+  ModelInventoryEntry,
   PronunciationConfig,
   ThemeAccent,
   VoiceAuditionResult,
+  VoiceDesignAuditionResult,
   VoiceProfile,
 } from "../types/takeone";
+import { VoiceDesignWorkshopModal } from "./VoiceDesignWorkshopModal";
+import type { VoiceDesignWorkshopDraft } from "./voiceDesignWorkshopReducer";
 
 interface VoiceBankProps {
   voices: VoiceProfile[];
+  models: ModelInventoryEntry[];
   pronunciation: PronunciationConfig;
   accent: ThemeAccent;
   appearance: AppearanceMode;
+  settingsOpen: boolean;
   auditionsByVoice: Record<string, VoiceAuditionResult>;
   onChangeAccent: (a: ThemeAccent) => void;
   onToggleAppearance: () => void;
+  onOpenModelsSettings: () => void;
   onAudition: (voiceId: string, text: string) => Promise<VoiceAuditionResult | undefined>;
+  onAuditionDesign: (params: {
+    instruct: string;
+    text: string;
+    language?: string | null;
+    speed?: number | null;
+  }) => Promise<VoiceDesignAuditionResult | undefined>;
   onReadAudioDataUrl: (audioPath: string) => Promise<string>;
-  onFreezeDesigned: (params: {
-    sourceId: string;
-    newId: string;
-    displayName: string;
-    sampleAudioPath: string;
-    referenceText: string;
-  }) => Promise<void>;
   onAddPreset: (params: { id: string; displayName: string; preset: CustomVoiceId; defaultInstruct?: string }) => Promise<void>;
   onAddCloned: (params: {
     id: string;
@@ -53,6 +58,8 @@ interface VoiceBankProps {
     referenceText: string;
     trimStartMs?: number | null;
     trimEndMs?: number | null;
+    designInstruct?: string | null;
+    language?: string | null;
   }) => Promise<VoiceProfile | undefined>;
   onPickAudioFile: () => Promise<string | null>;
   onInspectAudioFile: (audioPath: string) => Promise<AudioImportInspection>;
@@ -62,11 +69,10 @@ interface VoiceBankProps {
     trimStartMs?: number | null,
     trimEndMs?: number | null,
   ) => Promise<string>;
-  onAddDesigned: (params: { id: string; displayName: string; instruct: string }) => Promise<void>;
   onDeleteVoice: (voiceId: string) => Promise<void>;
 }
 
-type VoiceCategory = "cloned" | "designed" | "preset";
+type VoiceCategory = "cloned" | "preset";
 type CategoryFilter = "all" | VoiceCategory;
 
 interface ActiveAudioState {
@@ -119,25 +125,20 @@ function voiceMeta(voice: VoiceProfile): {
 } {
   if ("cloned" in voice.source) {
     const refText = voice.source.cloned.referenceText.trim();
+    const designInstruct = voice.source.cloned.designInstruct?.trim();
+    const frozenFrom = voice.source.cloned.frozenFromDesign?.trim();
     return {
       category: "cloned",
-      tag: voice.source.cloned.frozenFromDesign ? "已固化" : "克隆",
-      model: voice.source.cloned.frozenFromDesign
-        ? `Qwen3-TTS Base · 固化自 ${voice.source.cloned.frozenFromDesign}`
-        : refText
-          ? "Qwen3-TTS Base · 高保真 ICL 母带克隆"
-          : "Qwen3-TTS Base · 纯声纹 X-Vector 克隆",
+      tag: designInstruct ? "设计生成" : frozenFrom ? "已固化" : "克隆",
+      model: designInstruct
+        ? "Qwen3-TTS Base · 设计生成并固化克隆"
+        : frozenFrom
+          ? `Qwen3-TTS Base · 固化自 ${frozenFrom}`
+          : refText
+            ? "Qwen3-TTS Base · 高保真 ICL 母带克隆"
+            : "Qwen3-TTS Base · 纯声纹 X-Vector 克隆",
       summary: refText ? `参考文本：${refText}` : `参考母带：${voice.source.cloned.referenceAudioFile}`,
       accentColor: "var(--status-teal)",
-    };
-  }
-  if ("designed" in voice.source) {
-    return {
-      category: "designed",
-      tag: "设计",
-      model: "Qwen3-TTS VoiceDesign · 自然语言提示词驱动",
-      summary: voice.source.designed.instruct,
-      accentColor: "var(--accent)",
     };
   }
   return {
@@ -151,22 +152,24 @@ function voiceMeta(voice: VoiceProfile): {
 
 export function VoiceBank({
   voices,
+  models,
   pronunciation,
   accent,
   appearance,
+  settingsOpen,
   auditionsByVoice,
   onChangeAccent,
   onToggleAppearance,
+  onOpenModelsSettings,
   onAudition,
+  onAuditionDesign,
   onReadAudioDataUrl,
-  onFreezeDesigned,
   onAddPreset,
   onAddCloned,
   onPickAudioFile,
   onInspectAudioFile,
   onInspectVoiceReference,
   onTranscribeAudioFile,
-  onAddDesigned,
   onDeleteVoice,
 }: VoiceBankProps) {
   const [drawerVoiceId, setDrawerVoiceId] = useState<string | null>(null);
@@ -184,7 +187,8 @@ export function VoiceBank({
   const playSeqRef = useRef(0);
 
   // Add / Clone modal state
-  const [addModal, setAddModal] = useState<"clone" | "preset" | "designed" | null>(null);
+  const [addModal, setAddModal] = useState<"clone" | "preset" | null>(null);
+  const [workshopDraft, setWorkshopDraft] = useState<VoiceDesignWorkshopDraft | null>(null);
   const [draftName, setDraftName] = useState("");
   const [draftInstruct, setDraftInstruct] = useState("");
   const [draftPreset, setDraftPreset] = useState<CustomVoiceId>("serena");
@@ -262,7 +266,7 @@ export function VoiceBank({
 
   // Close drawer cleanly on Escape when no modal is blocking it
   useEffect(() => {
-    if (!drawerVoiceId && !addModal) return;
+    if (workshopDraft !== null || settingsOpen || (!drawerVoiceId && !addModal)) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (addModal) {
@@ -277,7 +281,7 @@ export function VoiceBank({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [drawerVoiceId, addModal, stopMasterPlayback]);
+  }, [drawerVoiceId, addModal, workshopDraft, settingsOpen, stopMasterPlayback]);
 
   // If the voice currently in drawer was deleted externally, close the drawer
   const drawerVoice = useMemo(
@@ -389,7 +393,6 @@ export function VoiceBank({
       return;
     }
 
-    // 3. For designed/preset voices without cache, synthesize default sample text on click & auto-play
     if (cardSynthesizingId) return;
     stopVoicePlayback();
     setCardSynthesizingId(voice.id);
@@ -545,7 +548,6 @@ export function VoiceBank({
   const grouped = useMemo(
     () => ({
       cloned: searchFiltered.filter((v) => "cloned" in v.source),
-      designed: searchFiltered.filter((v) => "designed" in v.source),
       preset: searchFiltered.filter((v) => "preset" in v.source),
     }),
     [searchFiltered],
@@ -554,7 +556,6 @@ export function VoiceBank({
   const filterTabs: { id: CategoryFilter; label: string; count: number }[] = [
     { id: "all", label: "全部", count: searchFiltered.length },
     { id: "cloned", label: "克隆", count: grouped.cloned.length },
-    { id: "designed", label: "设计", count: grouped.designed.length },
     { id: "preset", label: "预设", count: grouped.preset.length },
   ];
 
@@ -709,7 +710,7 @@ export function VoiceBank({
       <div className="topbar" data-tauri-drag-region>
         <div className="topbar-title-group">
           <div className="topbar-title">全局音色库</div>
-          <div className="topbar-subtitle">{voices.length} 个可用音色 · 卡片直点试听，点击卡片查看详情与固化</div>
+          <div className="topbar-subtitle">{voices.length} 个可用音色 · 卡片直点试听，点击卡片查看详情与配音试听</div>
         </div>
         <div className="topbar-actions">
           <button
@@ -719,7 +720,15 @@ export function VoiceBank({
           >
             <Upload size={12.5} /> 导入母带克隆
           </button>
-          <button className="btn-secondary" onClick={() => setAddModal("designed")}>
+          <button
+            className="btn-secondary"
+            onClick={() => {
+              stopVoicePlayback();
+              stopMasterPlayback();
+              setWorkshopDraft({});
+            }}
+            data-testid="voicebank-design-btn"
+          >
             <Sparkles size={12} /> 设计音色
           </button>
           <button className="btn-secondary" onClick={() => setAddModal("preset")}>
@@ -806,13 +815,12 @@ export function VoiceBank({
           ) : categoryFilter === "all" ? (
             <>
               {renderGroupSection("克隆音色", "Base", grouped.cloned, true)}
-              {renderGroupSection("设计音色", "VoiceDesign", grouped.designed, true)}
               {renderGroupSection("预设音色", "CustomVoice", grouped.preset, true)}
             </>
           ) : (
             renderGroupSection(
-              categoryFilter === "cloned" ? "克隆音色" : categoryFilter === "designed" ? "设计音色" : "预设音色",
-              categoryFilter === "cloned" ? "Base" : categoryFilter === "designed" ? "VoiceDesign" : "CustomVoice",
+              categoryFilter === "cloned" ? "克隆音色" : "预设音色",
+              categoryFilter === "cloned" ? "Base" : "CustomVoice",
               grouped[categoryFilter],
               false,
             )
@@ -823,7 +831,10 @@ export function VoiceBank({
       {/* Slide-over Voice Detail Drawer */}
       {drawerVoice && (() => {
         const meta = voiceMeta(drawerVoice);
-        const isDesigned = meta.category === "designed";
+        const designInstruct =
+          "cloned" in drawerVoice.source
+            ? drawerVoice.source.cloned.designInstruct?.trim() || ""
+            : "";
         return (
           <div
             className="voice-drawer-backdrop"
@@ -1026,40 +1037,34 @@ export function VoiceBank({
                   )}
                 </div>
 
-                {isDesigned && (
-                  <div className="freeze-callout" data-testid="voicebank-freeze-callout">
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 600 }}>
-                      <Snowflake size={15} style={{ color: "var(--accent)" }} />
-                      <span>试听满意？一键固化为克隆音色</span>
-                    </div>
-                    <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-                      设计音色每次推理存在细微音色漂移。将当前满意的试音样音固化为克隆音色，可在整期长视频中保持高度稳定一致的人声质感。
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                {designInstruct && (
+                  <div className="design-origin-callout" data-testid="voicebank-design-origin">
+                    <div className="card-title-row">
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <Sparkles size={13} style={{ color: "var(--accent)" }} />
+                        <span>设计来源描述</span>
+                      </span>
                       <button
                         type="button"
-                        className="btn-primary"
-                        disabled={!drawerAudition}
-                        onClick={async () => {
-                          if (!drawerAudition) return;
-                          const newId = `${drawerVoice.id}-frozen-${Date.now().toString().slice(-3)}`;
-                          await onFreezeDesigned({
-                            sourceId: drawerVoice.id,
-                            newId,
-                            displayName: `${drawerVoice.displayName} (固化)`,
-                            sampleAudioPath: drawerAudition.audioPath,
-                            referenceText: drawerAudition.text,
+                        className="btn-secondary"
+                        style={{ padding: "4px 10px", fontSize: 11.5 }}
+                        onClick={() => {
+                          stopVoicePlayback();
+                          stopMasterPlayback();
+                          setWorkshopDraft({
+                            instruct: designInstruct,
+                            language: drawerVoice.language ?? "zh",
+                            saveName: `${drawerVoice.displayName} (再设计)`,
                           });
-                          setDrawerVoiceId(newId);
                         }}
-                        data-testid="voicebank-freeze-btn"
+                        data-testid="voicebank-redesign-btn"
                       >
-                        <Snowflake size={12} />
-                        <span>{drawerAudition ? "用当前试音一键固化" : "请先点击上方合成试音"}</span>
+                        <Sparkles size={11.5} />
+                        <span>基于此描述再设计</span>
                       </button>
-                      {drawerAudition && (
-                        <span style={{ fontSize: 11, color: "var(--status-green)" }}>已自动填充试音 WAV 与台词</span>
-                      )}
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                      {designInstruct}
                     </div>
                   </div>
                 )}
@@ -1268,13 +1273,12 @@ export function VoiceBank({
         </div>
       )}
 
-      {/* Add Preset / Designed Voice Modal */}
-      {(addModal === "preset" || addModal === "designed") && (
+      {addModal === "preset" && (
         <div className="modal-backdrop" onClick={closeAddModal}>
           <div className="modal-card" style={{ width: 440, padding: 18, gap: 12 }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14.5, fontWeight: 600 }}>
               <Mic size={15} style={{ color: "var(--accent)" }} />
-              <span>{addModal === "preset" ? "添加 Qwen3 预设音色" : "新建 VoiceDesign 设计音色"}</span>
+              <span>添加 Qwen3 预设音色</span>
             </div>
             <input
               className="field-input"
@@ -1282,17 +1286,15 @@ export function VoiceBank({
               value={draftName}
               onChange={(e) => setDraftName(e.target.value)}
             />
-            {addModal === "preset" && (
-              <select className="field-input" value={draftPreset} onChange={(e) => setDraftPreset(e.target.value as CustomVoiceId)}>
-                {(["serena", "aiden", "dylan", "eric", "ono_anna", "ryan", "sohee", "uncle_fu", "vivian"] as CustomVoiceId[]).map((p) => (
-                  <option key={p} value={p}>{p}</option>
-                ))}
-              </select>
-            )}
+            <select className="field-input" value={draftPreset} onChange={(e) => setDraftPreset(e.target.value as CustomVoiceId)}>
+              {(["serena", "aiden", "dylan", "eric", "ono_anna", "ryan", "sohee", "uncle_fu", "vivian"] as CustomVoiceId[]).map((p) => (
+                <option key={p} value={p}>{p}</option>
+              ))}
+            </select>
             <textarea
               className="field-input"
               rows={3}
-              placeholder={addModal === "preset" ? "默认风格提示（可选）" : "自然语言描述声音特质，例如：沉稳磁性中年男旁白"}
+              placeholder="默认风格提示（可选）"
               value={draftInstruct}
               onChange={(e) => setDraftInstruct(e.target.value)}
             />
@@ -1300,14 +1302,10 @@ export function VoiceBank({
               <button className="btn-secondary" onClick={closeAddModal}>取消</button>
               <button
                 className="btn-primary"
-                disabled={!draftName.trim() || (addModal === "designed" && !draftInstruct.trim())}
+                disabled={!draftName.trim()}
                 onClick={async () => {
                   const id = `voice-${Date.now().toString().slice(-5)}`;
-                  if (addModal === "preset") {
-                    await onAddPreset({ id, displayName: draftName, preset: draftPreset, defaultInstruct: draftInstruct || undefined });
-                  } else {
-                    await onAddDesigned({ id, displayName: draftName, instruct: draftInstruct });
-                  }
+                  await onAddPreset({ id, displayName: draftName, preset: draftPreset, defaultInstruct: draftInstruct || undefined });
                   setDraftName("");
                   setDraftInstruct("");
                   closeAddModal();
@@ -1319,6 +1317,26 @@ export function VoiceBank({
             </div>
           </div>
         </div>
+      )}
+
+      {workshopDraft !== null && (
+        <VoiceDesignWorkshopModal
+          isOpen
+          initialDraft={workshopDraft}
+          models={models}
+          pronunciation={pronunciation}
+          isTopmost={!settingsOpen}
+          auditionPresets={AUDITION_PRESETS}
+          onClose={() => setWorkshopDraft(null)}
+          onOpenModelsSettings={onOpenModelsSettings}
+          onAuditionDesign={onAuditionDesign}
+          onReadAudioDataUrl={onReadAudioDataUrl}
+          onAddCloned={onAddCloned}
+          onSavedVoice={(created) => {
+            setWorkshopDraft(null);
+            setDrawerVoiceId(created.id);
+          }}
+        />
       )}
     </div>
   );

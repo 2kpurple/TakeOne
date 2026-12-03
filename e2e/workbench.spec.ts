@@ -164,13 +164,18 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
     await expect(page.getByTestId("inspector")).toBeVisible();
   });
 
-  test("5. Voice Bank card grid, inline card audition, drawer, and VoiceDesign freeze", async ({ page }) => {
+  test("5. Voice Bank card grid, inline card audition, drawer, and Design Workshop", async ({ page }) => {
     await bootApp(page, 1440, 900);
 
     await page.getByTestId("sidebar-voice-bank").click();
     await expect(page.getByTestId("voicebank-view")).toBeVisible();
     await expect(page.getByTestId("voicebank-grid")).toBeVisible();
     await expect(page.getByTestId("voicebank-drawer")).toHaveCount(0);
+
+    await expect(page.getByTestId("voicebank-filter-all")).toBeVisible();
+    await expect(page.getByTestId("voicebank-filter-cloned")).toBeVisible();
+    await expect(page.getByTestId("voicebank-filter-preset")).toBeVisible();
+    await expect(page.getByTestId("voicebank-filter-designed")).toHaveCount(0);
 
     // Card-level direct audition: cloned voice plays stored reference audio without opening drawer
     const hostCardPlay = page.getByTestId("voice-card-play-host-lin");
@@ -190,10 +195,18 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
     await saveShot(page, "06-voicebank-cards.png");
 
     // Category filter pills filter visible cards
-    await page.getByTestId("voicebank-filter-designed").click();
-    await expect(page.getByTestId("voice-item-narrator-warm")).toBeVisible();
+    await page.getByTestId("voicebank-filter-preset").click();
+    await expect(page.getByTestId("voice-item-serena-studio")).toBeVisible();
+    await expect(page.getByTestId("voice-item-ryan-narrator")).toBeVisible();
     await expect(page.getByTestId("voice-item-host-lin")).toHaveCount(0);
     await page.getByTestId("voicebank-filter-all").click();
+
+    await expect(page.getByTestId("voice-item-narrator-warm")).toContainText("设计生成");
+    await page.getByTestId("voice-item-narrator-warm").click();
+    await expect(page.getByTestId("voicebank-drawer")).toBeVisible();
+    await expect(page.getByTestId("voicebank-redesign-btn")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("voicebank-drawer")).toHaveCount(0);
 
     // Clicking a cloned voice card opens the slide-over drawer with stored master reference player
     await page.getByTestId("voice-item-host-lin").click();
@@ -207,23 +220,62 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
     await page.keyboard.press("Escape");
     await expect(page.getByTestId("voicebank-drawer")).toHaveCount(0);
 
-    // Open designed voice drawer, audition, and freeze
-    await page.getByTestId("voice-item-narrator-warm").click();
+    await page.getByTestId("voicebank-design-btn").click();
+    await expect(page.getByTestId("voice-design-workshop-modal")).toBeVisible();
+    await expect(page.getByTestId("workshop-missing-voicedesign")).toBeVisible();
+    await expect(page.getByTestId("workshop-generate-btn")).toBeDisabled();
+
+    const draftInstruct = "温柔理性、吐字清晰、节奏稳健的中文播客女声";
+    await page.getByTestId("workshop-instruct-input").fill(draftInstruct);
+
+    await page.getByTestId("workshop-goto-models-btn").click();
+    await expect(page.getByTestId("settings-modal")).toBeVisible();
+    await expect(page.getByTestId("model-family-row-qwen3_tts")).toBeVisible();
+    await page.getByTestId("model-family-row-qwen3_tts").click();
+    await page.getByTestId("model-download-qwen3_tts_1_7b_voicedesign_q8_0").click();
+    await expect(page.getByTestId("model-delete-qwen3_tts_1_7b_voicedesign_q8_0")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("settings-modal")).toHaveCount(0);
+
+    await expect(page.getByTestId("voice-design-workshop-modal")).toBeVisible();
+    await expect(page.getByTestId("workshop-missing-voicedesign")).toHaveCount(0);
+    await expect(page.getByTestId("workshop-instruct-input")).toHaveValue(draftInstruct);
+    await expect(page.getByTestId("workshop-generate-btn")).toBeEnabled();
+
+    await page.getByTestId("workshop-generate-btn").click();
+    await expect(page.getByTestId("workshop-take-0")).toBeVisible();
+    await page.getByTestId("workshop-generate-btn").click();
+    await expect(page.getByTestId("workshop-take-1")).toBeVisible();
+    await expect(page.getByTestId("workshop-take-1")).toHaveClass(/selected/);
+
+    await page.getByTestId("workshop-take-select-0").click();
+    await expect(page.getByTestId("workshop-take-0")).toHaveClass(/selected/);
+    const take0Play = page.getByTestId("workshop-take-play-0");
+    await take0Play.click();
+    await expect(take0Play).toHaveClass(/active/);
+    await take0Play.click();
+    await expect(take0Play).not.toHaveClass(/active/);
+    await saveShot(page, "06-voicebank-workshop.png");
+
+    await page.getByTestId("workshop-save-name-input").fill("工坊定制女声");
+    await page.getByTestId("workshop-save-btn").click();
+    await expect(page.getByTestId("voice-design-workshop-modal")).toHaveCount(0);
+
+    await expect(page.getByTestId("sidebar-voice-bank")).toContainText("5");
     await expect(page.getByTestId("voicebank-drawer")).toBeVisible();
-    await expect(page.getByTestId("voicebank-freeze-callout")).toBeVisible();
+    await expect(page.getByTestId("voicebank-redesign-btn")).toBeVisible();
 
-    await page.getByTestId("voicebank-audition-btn").click();
-    await expect(page.getByTestId("voicebank-audition-player")).toBeVisible();
-    await saveShot(page, "06-voicebank-freeze.png");
+    await page.getByTestId("voicebank-redesign-btn").click();
+    await expect(page.getByTestId("voice-design-workshop-modal")).toBeVisible();
+    await expect(page.getByTestId("workshop-instruct-input")).toHaveValue(draftInstruct);
+    await expect(page.getByTestId("workshop-save-name-input")).toHaveValue("工坊定制女声 (再设计)");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("voice-design-workshop-modal")).toHaveCount(0);
 
-    const freezeBtn = page.getByTestId("voicebank-freeze-btn");
-    await expect(freezeBtn).toBeEnabled();
-    await freezeBtn.click();
-
-    // New frozen cloned voice appears and sidebar badge increments from 3 to 4
-    await expect(page.getByTestId("sidebar-voice-bank")).toContainText("4");
     await page.getByTestId("voicebank-drawer-close").click();
     await expect(page.getByTestId("voicebank-drawer")).toHaveCount(0);
+    await expect(page.locator('[data-testid^="voice-item-"]').filter({ hasText: "工坊定制女声" })).toContainText("设计生成");
 
     // Test importing a master audio file for voice cloning + one-click ASR
     await page.getByTestId("voicebank-import-clone-btn").click();
@@ -238,7 +290,7 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
 
     await page.getByTestId("clone-submit-btn").click();
     await expect(page.getByTestId("clone-import-modal")).toHaveCount(0);
-    await expect(page.getByTestId("sidebar-voice-bank")).toContainText("5");
+    await expect(page.getByTestId("sidebar-voice-bank")).toContainText("6");
   });
 
   test("6. Settings modal (Engine + Pronunciation Dictionary live preview)", async ({ page }) => {

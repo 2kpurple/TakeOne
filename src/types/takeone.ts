@@ -15,11 +15,14 @@ export type AppearanceMode = "light" | "dark";
 export type StemExportMode = "none" | "perSegment" | "perSpeaker";
 export type ModelDownloadMirror = "modelscope" | "huggingface";
 
+export type SettingsTab = "engine" | "models" | "pronunciation";
+
 export type VoiceSource =
   | {
       cloned: {
         referenceAudioFile: string;
         referenceText: string;
+        designInstruct?: string | null;
         frozenFromDesign?: string | null;
       };
     }
@@ -27,11 +30,6 @@ export type VoiceSource =
       preset: {
         voiceID: CustomVoiceId;
         defaultInstruct?: string | null;
-      };
-    }
-  | {
-      designed: {
-        instruct: string;
       };
     };
 
@@ -343,6 +341,18 @@ export interface ExportResult {
 
 export interface VoiceAuditionResult {
   voiceId: string;
+  text: string;
+  spokenText: string;
+  audioPath: string;
+  durationMs: number;
+  waveformPeaks: number[];
+  seed: number;
+}
+
+export interface VoiceDesignAuditionResult {
+  instruct: string;
+  language?: string | null;
+  speed: number;
   text: string;
   spokenText: string;
   audioPath: string;

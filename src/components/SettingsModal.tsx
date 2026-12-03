@@ -31,14 +31,13 @@ import type {
   ModelParamPreset,
   ModelParamsUpdateResult,
   PronunciationAutoRules,
+  SettingsTab,
   TakeOneSettings,
   ThemeAccent,
 } from "../types/takeone";
 
-type SettingsTab = "engine" | "models" | "pronunciation";
-
 interface SettingsModalProps {
-  initialTab: "engine" | "pronunciation";
+  initialTab: SettingsTab;
   settings: TakeOneSettings;
   engineStatus: EngineStatus;
   models: ModelInventoryEntry[];
@@ -281,9 +280,7 @@ export function SettingsModal({
   onAddEntry,
   onDeleteEntry,
 }: SettingsModalProps) {
-  const [tab, setTab] = useState<SettingsTab>(() =>
-    initialTab === "pronunciation" ? "pronunciation" : "engine",
-  );
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [activeFamilyKey, setActiveFamilyKey] = useState<string | null>(null);
   const [confirmDeletePkgId, setConfirmDeletePkgId] = useState<string | null>(null);
   const [expandedAdvancedFamilies, setExpandedAdvancedFamilies] = useState<Record<string, boolean>>({});
@@ -669,7 +666,7 @@ export function SettingsModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose} data-testid="settings-modal">
+    <div className="modal-backdrop settings-modal-backdrop" onClick={onClose} data-testid="settings-modal">
       <div
         className="modal-card settings-modal-card"
         onClick={(e) => e.stopPropagation()}

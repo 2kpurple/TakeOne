@@ -9,6 +9,7 @@ import { Workbench } from "./components/Workbench";
 import type {
   AppearanceMode,
   BootstrapPayload,
+  SettingsTab,
   ThemeAccent,
   VoiceAuditionResult,
   WorkbenchSnapshot,
@@ -23,7 +24,7 @@ export function App() {
   const [appearance, setAppearance] = useState<AppearanceMode>("light");
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<"engine" | "pronunciation">("engine");
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("engine");
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectScript, setNewProjectScript] = useState(
@@ -261,12 +262,18 @@ export function App() {
         {activeSection === "voiceBank" ? (
           <VoiceBank
             voices={bootstrap.voices}
+            models={bootstrap.models}
             pronunciation={bootstrap.settings.pronunciation}
             accent={accent}
             appearance={appearance}
+            settingsOpen={settingsOpen}
             auditionsByVoice={auditionsByVoice}
             onChangeAccent={handleChangeAccent}
             onToggleAppearance={handleToggleAppearance}
+            onOpenModelsSettings={() => {
+              setSettingsInitialTab("models");
+              setSettingsOpen(true);
+            }}
             onAudition={async (voiceId, text) => {
               const res = await runSafe(() => backend.synthesizeVoiceAudition(voiceId, text));
               if (res) {
@@ -274,13 +281,8 @@ export function App() {
               }
               return res;
             }}
+            onAuditionDesign={(params) => runSafe(() => backend.auditionVoiceDesign(params))}
             onReadAudioDataUrl={(audioPath) => backend.readAudioDataUrl(audioPath)}
-            onFreezeDesigned={async (params) => {
-              await runSafe(async () => {
-                await backend.freezeDesignedVoice(params);
-                await refreshProjectsList();
-              });
-            }}
             onAddPreset={async (params) => {
               await runSafe(async () => {
                 await backend.addPresetVoice(params);
@@ -301,12 +303,6 @@ export function App() {
             onTranscribeAudioFile={(audioPath, trimStartMs, trimEndMs) =>
               backend.transcribeAudioFile(audioPath, trimStartMs, trimEndMs)
             }
-            onAddDesigned={async (params) => {
-              await runSafe(async () => {
-                await backend.addDesignedVoice(params);
-                await refreshProjectsList();
-              });
-            }}
             onDeleteVoice={async (voiceId) => {
               await runSafe(async () => {
                 await backend.deleteVoice(voiceId);
