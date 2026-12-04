@@ -15,7 +15,7 @@ export type AppearanceMode = "light" | "dark";
 export type StemExportMode = "none" | "perSegment" | "perSpeaker";
 export type ModelDownloadMirror = "modelscope" | "huggingface";
 
-export type SettingsTab = "engine" | "models" | "pronunciation";
+export type SettingsTab = "engine" | "models" | "pronunciation" | "ai";
 
 export type VoiceSource =
   | {
@@ -286,12 +286,44 @@ export interface ModelParamsUpdateResult {
   requiresEngineRestart: boolean;
 }
 
+export interface AiProviderSettings {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export type SplitStrategy = "smart" | "bySentence" | "preserveParagraphs";
+export type TextImportWriteMode = "replace" | "append";
+
+export interface ScriptSegmentDraft {
+  sectionTitle?: string | null;
+  speaker: string;
+  spokenText: string;
+  directives: SegmentDirectives;
+}
+
+export interface ImportedSpeakerSummary {
+  rawName: string;
+  normalizedName: string;
+  segmentCount: number;
+  isExistingInCast: boolean;
+}
+
+export interface TextImportPreview {
+  segments: ScriptSegmentDraft[];
+  speakers: ImportedSpeakerSummary[];
+  previewMarkdown: string;
+  detectedFormat: string;
+  warnings: string[];
+}
+
 export interface TakeOneSettings {
   schemaVersion: number;
   modelsDirectoryPath?: string | null;
   downloadMirror: ModelDownloadMirror;
   pronunciation: PronunciationConfig;
   modelParams?: Record<string, ModelFamilyParams>;
+  ai?: AiProviderSettings;
   themeAccent?: string | null;
   appearance?: string | null;
 }

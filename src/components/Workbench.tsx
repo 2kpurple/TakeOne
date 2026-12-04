@@ -9,6 +9,7 @@ import {
   Crosshair,
   Download,
   Edit3,
+  FileUp,
   FolderOpen,
   ListOrdered,
   Loader2,
@@ -94,6 +95,7 @@ interface WorkbenchProps {
   onExport: (stemMode: StemExportMode, mastering: MasteringConfig) => Promise<ExportResult>;
   onReadAudioDataUrl: (audioPath: string) => Promise<string>;
   onRevealPath: (path: string) => Promise<void>;
+  onOpenTextImport: (initialFilePath?: string | null) => void;
 }
 
 type FilterKind = "all" | "pending" | "qc";
@@ -281,6 +283,7 @@ export function Workbench({
   onExport,
   onReadAudioDataUrl,
   onRevealPath,
+  onOpenTextImport,
 }: WorkbenchProps) {
   const [mode, setMode] = useState<"script" | "markdown">("script");
   const [filter, setFilter] = useState<FilterKind>("all");
@@ -496,6 +499,29 @@ export function Workbench({
     castPopover ? snapshot.config.cast[castPopover.speaker]?.speed : undefined,
     castPopover ? snapshot.config.cast[castPopover.speaker]?.instruct : undefined,
   ]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/webview").then(async ({ getCurrentWebview }) => {
+      try {
+        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+          if (event.payload.type !== "drop") return;
+          const path = event.payload.paths.find((p) =>
+            /\.(txt|md|srt|vtt|ass|ssa)$/i.test(p),
+          );
+          if (path) {
+            onOpenTextImport(path);
+          }
+        });
+      } catch {
+        // Ignore in non-webview environments
+      }
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [onOpenTextImport]);
 
   useEffect(() => {
     setRawDraft(snapshot.rawScript);
@@ -1007,6 +1033,14 @@ export function Workbench({
         </div>
 
         <div className="topbar-actions">
+          <button
+            className="btn-secondary"
+            onClick={() => onOpenTextImport(null)}
+            data-testid="topbar-import-text-btn"
+          >
+            <FileUp size={12.5} />
+            <span>导入文本</span>
+          </button>
           <div style={{ position: "relative" }}>
             <button
               className="btn-secondary"

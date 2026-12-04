@@ -1,9 +1,10 @@
 import { listen } from "@tauri-apps/api/event";
-import { Plus, X } from "lucide-react";
+import { FileUp, Plus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { backend, isTauriRuntime } from "./api/backend";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
+import { TextImportModal } from "./components/TextImportModal";
 import { VoiceBank } from "./components/VoiceBank";
 import { Workbench } from "./components/Workbench";
 import { renderQueueReducer, type RenderQueueMap } from "./state/renderQueueReducer";
@@ -32,6 +33,10 @@ export function App() {
   const [newProjectScript, setNewProjectScript] = useState(
     "# 开场\n[@旁白] 欢迎来到本期视频，今天我们来实测 TakeOne 本地配音工作台。\n",
   );
+  const [textImportState, setTextImportState] = useState<{
+    mode: "create" | "workbench";
+    initialFilePath?: string | null;
+  } | null>(null);
   const [queueByProject, dispatchQueue] = useReducer(
     renderQueueReducer,
     undefined,
@@ -567,6 +572,9 @@ export function App() {
             onExport={(stemMode, mastering) => backend.exportProject(snapshot.config.id, stemMode, mastering)}
             onReadAudioDataUrl={(audioPath) => backend.readAudioDataUrl(audioPath)}
             onRevealPath={(path) => backend.revealPath(path)}
+            onOpenTextImport={(initialFilePath) =>
+              setTextImportState({ mode: "workbench", initialFilePath })
+            }
           />
         ) : (
           <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 12 }}>
@@ -684,6 +692,10 @@ export function App() {
               setSnapshot(snap);
             }
           }}
+          onUpdateAiSettings={async (ai) => {
+            const updated = await backend.updateAiSettings(ai);
+            setBootstrap((prev) => (prev ? { ...prev, settings: updated } : prev));
+          }}
         />
       )}
 
@@ -711,36 +723,85 @@ export function App() {
               value={newProjectScript}
               onChange={(e) => setNewProjectScript(e.target.value)}
             />
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button className="btn-secondary" onClick={() => setNewProjectOpen(false)}>
-                取消
-              </button>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <button
-                className="btn-primary"
-                disabled={!newProjectName.trim()}
-                onClick={async () => {
-                  const snap = await runSafe(() =>
-                    backend.createProject({
-                      name: newProjectName.trim(),
-                      defaultVoiceId: bootstrap.voices[0]?.id ?? "serena-studio",
-                      initialScript: newProjectScript,
-                    }),
-                  );
-                  if (!snap) return;
-                  await refreshProjectsList();
-                  setActiveSection("projects");
-                  setSelectedProjectId(snap.config.id);
-                  setSnapshot(snap);
-                  setNewProjectName("");
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
                   setNewProjectOpen(false);
+                  setTextImportState({ mode: "create", initialFilePath: null });
                 }}
-                data-testid="new-project-submit-btn"
+                data-testid="new-project-import-btn"
               >
-                创建项目
+                <FileUp size={13} />
+                <span>从文本/字幕导入…</span>
               </button>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="btn-secondary" onClick={() => setNewProjectOpen(false)}>
+                  取消
+                </button>
+                <button
+                  className="btn-primary"
+                  disabled={!newProjectName.trim()}
+                  onClick={async () => {
+                    const snap = await runSafe(() =>
+                      backend.createProject({
+                        name: newProjectName.trim(),
+                        defaultVoiceId: bootstrap.voices[0]?.id ?? "serena-studio",
+                        initialScript: newProjectScript,
+                      }),
+                    );
+                    if (!snap) return;
+                    await refreshProjectsList();
+                    setActiveSection("projects");
+                    setSelectedProjectId(snap.config.id);
+                    setSnapshot(snap);
+                    setNewProjectName("");
+                    setNewProjectOpen(false);
+                  }}
+                  data-testid="new-project-submit-btn"
+                >
+                  创建项目
+                </button>
+              </div>
             </div>
           </div>
         </div>
+      )}
+
+      {textImportState && (
+        <TextImportModal
+          mode={textImportState.mode}
+          projectId={textImportState.mode === "workbench" ? snapshot?.config.id : undefined}
+          existingSpeakers={
+            textImportState.mode === "workbench" && snapshot
+              ? Array.from(
+                  new Set([
+                    snapshot.config.defaultSpeaker,
+                    ...Object.keys(snapshot.config.cast),
+                  ]),
+                )
+              : []
+          }
+          hasExistingSegments={
+            textImportState.mode === "workbench" && Boolean(snapshot && snapshot.cards.length > 0)
+          }
+          voices={bootstrap.voices}
+          settings={bootstrap.settings}
+          initialFilePath={textImportState.initialFilePath}
+          onClose={() => setTextImportState(null)}
+          onOpenAiSettings={() => {
+            setTextImportState(null);
+            setSettingsInitialTab("ai");
+            setSettingsOpen(true);
+          }}
+          onApplied={async (snap) => {
+            setActiveSection("projects");
+            setSelectedProjectId(snap.config.id);
+            setSnapshot(snap);
+            await refreshProjectsList();
+          }}
+        />
       )}
     </div>
   );

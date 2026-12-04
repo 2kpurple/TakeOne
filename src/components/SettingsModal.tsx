@@ -14,13 +14,15 @@ import {
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   Trash2,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { analyzePronunciationLocal } from "../api/backend";
+import { analyzePronunciationLocal, backend } from "../api/backend";
 import type {
+  AiProviderSettings,
   AppearanceMode,
   EngineStatus,
   ModelDownloadMirror,
@@ -67,6 +69,7 @@ interface SettingsModalProps {
   onUpdateRules: (rules: PronunciationAutoRules) => void;
   onAddEntry: (term: string, spoken: string, note?: string) => void;
   onDeleteEntry: (id: string) => void;
+  onUpdateAiSettings: (ai: AiProviderSettings) => Promise<void>;
 }
 
 const OPTION_COPY: Record<string, { label: string; hint: string }> = {
@@ -279,6 +282,7 @@ export function SettingsModal({
   onUpdateRules,
   onAddEntry,
   onDeleteEntry,
+  onUpdateAiSettings,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [activeFamilyKey, setActiveFamilyKey] = useState<string | null>(null);
@@ -294,6 +298,14 @@ export function SettingsModal({
   const [newTerm, setNewTerm] = useState("");
   const [newSpoken, setNewSpoken] = useState("");
   const [newNote, setNewNote] = useState("");
+  const [aiDraft, setAiDraft] = useState<AiProviderSettings>({
+    baseUrl: settings.ai?.baseUrl ?? "",
+    apiKey: settings.ai?.apiKey ?? "",
+    model: settings.ai?.model ?? "",
+  });
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiStatusMsg, setAiStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -719,6 +731,21 @@ export function SettingsModal({
                   <span className="settings-nav-text">发音词典</span>
                 </span>
                 <span className="settings-nav-count">{settings.pronunciation.entries.length}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`settings-nav-item ${tab === "ai" ? "active" : ""}`}
+                onClick={() => switchTab("ai")}
+                data-testid="settings-tab-ai"
+              >
+                <span className="settings-nav-label">
+                  <Sparkles size={14} />
+                  <span className="settings-nav-text">AI 服务</span>
+                </span>
+                <span
+                  className={`status-dot ${settings.ai?.baseUrl && settings.ai?.model ? "green" : "muted"}`}
+                />
               </button>
             </div>
           </div>
@@ -1341,6 +1368,110 @@ export function SettingsModal({
                 </div>
               </div>
               </>
+            )}
+
+            {tab === "ai" && (
+              <div className="settings-card" data-testid="settings-ai-panel">
+                <div className="card-title-row">
+                  <span>全局 AI 服务（OpenAI 兼容接口）</span>
+                  <span style={{ fontSize: 11.5, color: "var(--text-tertiary)" }}>
+                    供文本智能分角与后续 AI 功能共用
+                  </span>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 4 }}>
+                      Base URL
+                    </div>
+                    <input
+                      className="field-input"
+                      placeholder="https://api.openai.com/v1 或 http://localhost:11434/v1"
+                      value={aiDraft.baseUrl}
+                      onChange={(e) => setAiDraft((prev) => ({ ...prev, baseUrl: e.target.value }))}
+                      data-testid="ai-base-url-input"
+                    />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 4 }}>
+                      API Key（本地模型可留空）
+                    </div>
+                    <input
+                      type="password"
+                      className="field-input"
+                      placeholder="sk-..."
+                      value={aiDraft.apiKey}
+                      onChange={(e) => setAiDraft((prev) => ({ ...prev, apiKey: e.target.value }))}
+                      data-testid="ai-api-key-input"
+                    />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 4 }}>
+                      Model
+                    </div>
+                    <input
+                      className="field-input"
+                      placeholder="gpt-4o-mini / deepseek-chat / qwen2.5:14b"
+                      value={aiDraft.model}
+                      onChange={(e) => setAiDraft((prev) => ({ ...prev, model: e.target.value }))}
+                      data-testid="ai-model-input"
+                    />
+                  </div>
+                </div>
+                {aiStatusMsg && (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: aiStatusMsg.ok ? "var(--status-green)" : "#dc2626",
+                      marginTop: 4,
+                    }}
+                    data-testid="ai-status-msg"
+                  >
+                    {aiStatusMsg.text}
+                  </div>
+                )}
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={aiTesting || !aiDraft.baseUrl.trim() || !aiDraft.model.trim()}
+                    onClick={async () => {
+                      setAiTesting(true);
+                      setAiStatusMsg(null);
+                      try {
+                        await backend.testAiConnection(aiDraft);
+                        setAiStatusMsg({ ok: true, text: "连接测试成功" });
+                      } catch (e) {
+                        setAiStatusMsg({ ok: false, text: String(e) });
+                      } finally {
+                        setAiTesting(false);
+                      }
+                    }}
+                    data-testid="ai-test-btn"
+                  >
+                    {aiTesting ? "测试中..." : "测试连接"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={aiSaving}
+                    onClick={async () => {
+                      setAiSaving(true);
+                      setAiStatusMsg(null);
+                      try {
+                        await onUpdateAiSettings(aiDraft);
+                        setAiStatusMsg({ ok: true, text: "已保存全局 AI 配置" });
+                      } catch (e) {
+                        setAiStatusMsg({ ok: false, text: String(e) });
+                      } finally {
+                        setAiSaving(false);
+                      }
+                    }}
+                    data-testid="ai-save-btn"
+                  >
+                    {aiSaving ? "保存中..." : "保存配置"}
+                  </button>
+                </div>
+              </div>
             )}
           </div>
         </section>

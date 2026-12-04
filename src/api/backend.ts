@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AiProviderSettings,
   AlignedWord,
   AudioImportInspection,
   BootstrapPayload,
@@ -9,6 +10,7 @@ import type {
   EngineStatus,
   EnqueueRenderResult,
   ExportResult,
+  ImportedSpeakerSummary,
   MasteringConfig,
   ModelDownloadMirror,
   ModelFamilyParams,
@@ -29,12 +31,16 @@ import type {
   RenderQueueEvent,
   RenderQueueItem,
   ScriptParseWarning,
+  ScriptSegmentDraft,
   SegmentCardDto,
   SegmentDirectives,
   SegmentSyncState,
+  SplitStrategy,
   StemExportMode,
   TakeOneSettings,
   TakeRecord,
+  TextImportPreview,
+  TextImportWriteMode,
   VoiceAuditionResult,
   VoiceDesignAuditionResult,
   VoiceProfile,
@@ -174,6 +180,35 @@ export interface TakeOneBackend {
   revealPath(path: string): Promise<void>;
   pickDirectory(title: string): Promise<string | null>;
   pickAudioFile(title: string): Promise<string | null>;
+  pickTextFile(title: string): Promise<string | null>;
+  testAiConnection(settings: AiProviderSettings): Promise<string>;
+  updateAiSettings(ai: AiProviderSettings): Promise<TakeOneSettings>;
+  previewTextImport(params: {
+    projectId?: string;
+    rawText?: string;
+    filePath?: string;
+    splitStrategy?: SplitStrategy;
+  }): Promise<TextImportPreview>;
+  aiFormatImportText(params: {
+    projectId?: string;
+    rawText?: string;
+    filePath?: string;
+    splitStrategy?: SplitStrategy;
+  }): Promise<TextImportPreview>;
+  applyTextImport(params: {
+    projectId: string;
+    segments: ScriptSegmentDraft[];
+    speakerMappings: Record<string, string>;
+    writeMode: TextImportWriteMode;
+  }): Promise<WorkbenchSnapshot>;
+  createProjectFromImport(params: {
+    name: string;
+    defaultVoiceId: string;
+    segments: ScriptSegmentDraft[];
+    speakerMappings: Record<string, string>;
+    externalDirectory?: string;
+  }): Promise<WorkbenchSnapshot>;
+  buildAiImportPrompt(projectId?: string): Promise<string>;
 }
 
 class TauriBackend implements TakeOneBackend {
@@ -444,6 +479,56 @@ class TauriBackend implements TakeOneBackend {
       filters: [{ name: "Audio / Video", extensions: ["wav", "m4a", "mp3", "flac", "aiff", "aac", "mp4", "mov"] }],
     });
     return typeof selected === "string" ? selected : null;
+  }
+  async pickTextFile(title: string) {
+    const selected = await open({
+      multiple: false,
+      title,
+      filters: [{ name: "Text / Subtitle", extensions: ["txt", "md", "srt", "vtt", "ass", "ssa"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  }
+  testAiConnection(settings: AiProviderSettings) {
+    return invoke<string>("test_ai_connection", { settings });
+  }
+  updateAiSettings(ai: AiProviderSettings) {
+    return invoke<TakeOneSettings>("update_ai_settings", { ai });
+  }
+  previewTextImport(params: {
+    projectId?: string;
+    rawText?: string;
+    filePath?: string;
+    splitStrategy?: SplitStrategy;
+  }) {
+    return invoke<TextImportPreview>("preview_text_import", params);
+  }
+  aiFormatImportText(params: {
+    projectId?: string;
+    rawText?: string;
+    filePath?: string;
+    splitStrategy?: SplitStrategy;
+  }) {
+    return invoke<TextImportPreview>("ai_format_import_text", params);
+  }
+  applyTextImport(params: {
+    projectId: string;
+    segments: ScriptSegmentDraft[];
+    speakerMappings: Record<string, string>;
+    writeMode: TextImportWriteMode;
+  }) {
+    return invoke<WorkbenchSnapshot>("apply_text_import", params);
+  }
+  createProjectFromImport(params: {
+    name: string;
+    defaultVoiceId: string;
+    segments: ScriptSegmentDraft[];
+    speakerMappings: Record<string, string>;
+    externalDirectory?: string;
+  }) {
+    return invoke<WorkbenchSnapshot>("create_project_from_import", params);
+  }
+  buildAiImportPrompt(projectId?: string) {
+    return invoke<string>("build_ai_import_prompt", { projectId });
   }
 }
 
@@ -2993,6 +3078,274 @@ class BrowserFixtureBackend implements TakeOneBackend {
   }
   async pickAudioFile() {
     return "/Users/demo/Desktop/播客母带_主理人.wav";
+  }
+  async pickTextFile() {
+    return null;
+  }
+  async testAiConnection(settings: AiProviderSettings) {
+    if (!settings.baseUrl.trim() || !settings.model.trim()) {
+      throw new Error("请先填写 Base URL 与 Model");
+    }
+    return "OK";
+  }
+  async updateAiSettings(ai: AiProviderSettings) {
+    this.settings = { ...this.settings, ai: { ...ai } };
+    return this.settings;
+  }
+  private getExistingSpeakersForProject(projectId?: string): { defaultSpeaker: string; existing: string[] } {
+    if (!projectId || !this.projects[projectId]) {
+      return { defaultSpeaker: DEFAULT_SPEAKER_NAME, existing: [DEFAULT_SPEAKER_NAME] };
+    }
+    const cfg = this.projects[projectId].config;
+    const keys = Object.keys(cfg.cast);
+    if (!keys.includes(cfg.defaultSpeaker)) keys.unshift(cfg.defaultSpeaker);
+    return { defaultSpeaker: cfg.defaultSpeaker, existing: keys };
+  }
+  private parseFixtureImport(
+    rawText: string,
+    projectId?: string,
+    splitStrategy: SplitStrategy = "smart",
+    formatHint?: string,
+  ): TextImportPreview {
+    const { defaultSpeaker, existing } = this.getExistingSpeakersForProject(projectId);
+    const cleanedText = rawText.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+    const normSpeaker = (s: string) => {
+      const cleaned = s.trim().replace(/[\[\]]/g, "").replace(/\s+/g, "_").replace(/^_+|_+$/g, "").slice(0, 24);
+      return cleaned || defaultSpeaker;
+    };
+
+    let detectedFormat = formatHint || "text";
+    let segments: ScriptSegmentDraft[] = [];
+
+    const tsRe = /^(?:\d+:)?\d{1,2}:\d{2}[,.]\d{1,3}\s*-->\s*(?:\d+:)?\d{1,2}:\d{2}[,.]\d{1,3}/;
+    if (/^\[events\]/im.test(cleanedText) && /^dialogue:/im.test(cleanedText)) {
+      detectedFormat = "ass";
+      const rawItems: Array<{ sp?: string; text: string }> = [];
+      for (const line of cleanedText.split("\n")) {
+        if (/^dialogue:/i.test(line.trim())) {
+          const cols = line.trim().slice(9).split(",");
+          if (cols.length >= 10) {
+            const sp = cols[4].trim();
+            const body = cols.slice(9).join(",").replace(/\{\\[^}]*\}/g, "").replace(/\\[Nnh]/g, " ").trim();
+            if (body) rawItems.push({ sp: sp ? normSpeaker(sp) : undefined, text: body });
+          }
+        }
+      }
+      const distinct = new Set(rawItems.map((i) => i.sp).filter(Boolean));
+      segments = rawItems.map((i) => ({
+        sectionTitle: null,
+        speaker: distinct.size >= 2 && i.sp ? i.sp : defaultSpeaker,
+        spokenText: i.text,
+        directives: {},
+      }));
+    } else if (cleanedText.split("\n").some((l) => tsRe.test(l.trim()))) {
+      detectedFormat = /^\s*WEBVTT/i.test(cleanedText) ? "vtt" : "srt";
+      const rawItems: Array<{ sp?: string; text: string }> = [];
+      for (const block of cleanedText.split(/\n\s*\n/)) {
+        const lines = block.split("\n");
+        const tsIdx = lines.findIndex((l) => tsRe.test(l.trim()));
+        if (tsIdx < 0) continue;
+        const bodyLines = lines.slice(tsIdx + 1);
+        const joinedRaw = bodyLines.join(" ");
+        const vMatch = joinedRaw.match(/<v(?:\.[^\s>]*)?\s+([^>]+)>/);
+        const text = bodyLines
+          .map((l) => l.replace(/\{\\[^}]*\}/g, "").replace(/<[^>]*>/g, "").replace(/&nbsp;/g, " ").trim())
+          .filter(Boolean)
+          .join(" ");
+        if (text) rawItems.push({ sp: vMatch ? normSpeaker(vMatch[1]) : undefined, text });
+      }
+      const distinct = new Set(rawItems.map((i) => i.sp).filter(Boolean));
+      segments = rawItems.map((i) => ({
+        sectionTitle: null,
+        speaker: distinct.size >= 2 && i.sp ? i.sp : defaultSpeaker,
+        spokenText: i.text,
+        directives: {},
+      }));
+    } else {
+      let curSection: string | null = null;
+      const lines = cleanedText.split("\n");
+      const rawEntries: Array<{ section: string | null; kind: "native" | "colon" | "plain"; sp?: string; text: string }> = [];
+      for (const rawLine of lines) {
+        const t = rawLine.trim();
+        if (!t || /^(?:-{3,}|\*{3,}|_{3,})$/.test(t)) continue;
+        if (t.startsWith("#")) {
+          const title = t.replace(/^#+/, "").trim();
+          if (title) curSection = title;
+          continue;
+        }
+        const nativeM = t.match(/^\[@([^\[\]\n]{1,32})\]\s*(.+)$/);
+        if (nativeM) {
+          const body = nativeM[2].replace(/!\[[^\]]*\]\([^)]*\)/g, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/\*\*/g, "").trim();
+          if (body) rawEntries.push({ section: curSection, kind: "native", sp: normSpeaker(nativeM[1]), text: body });
+          continue;
+        }
+        const cleaned = t
+          .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+          .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+          .replace(/^>+\s*/, "")
+          .replace(/^[-*]\s+/, "")
+          .replace(/\*\*|__|`/g, "")
+          .trim();
+        if (!cleaned) continue;
+        const colonM = cleaned.match(/^([^：:\[\]\n]{1,24})[：:]\s*(.+)$/);
+        if (colonM && !/^\d+$|^https?$/i.test(colonM[1].trim())) {
+          rawEntries.push({ section: curSection, kind: "colon", sp: normSpeaker(colonM[1]), text: colonM[2].trim() });
+        } else {
+          rawEntries.push({ section: curSection, kind: "plain", text: cleaned });
+        }
+      }
+      const colonEntries = rawEntries.filter((e) => e.kind === "colon");
+      const colonSpeakers = new Set(colonEntries.map((e) => e.sp));
+      const useColon = colonSpeakers.size >= 2 && colonEntries.length * 2 >= Math.max(1, rawEntries.length);
+      for (const entry of rawEntries) {
+        if (entry.kind === "native" || (useColon && entry.kind === "colon")) {
+          segments.push({ sectionTitle: entry.section, speaker: entry.sp!, spokenText: entry.text, directives: {} });
+        } else if (useColon && entry.kind === "plain" && segments.length > 0 && segments[segments.length - 1].sectionTitle === entry.section) {
+          segments[segments.length - 1].spokenText += entry.text;
+        } else {
+          const fullText = entry.kind === "colon" ? `${entry.sp}：${entry.text}` : entry.text;
+          segments.push({ sectionTitle: entry.section, speaker: defaultSpeaker, spokenText: fullText, directives: {} });
+        }
+      }
+    }
+
+    const splitOut: ScriptSegmentDraft[] = [];
+    const sentRe = /[^。！？!?…]+[。！？!?…]+[”’」』）)》】"']*/g;
+    for (const seg of segments) {
+      const shouldSplit =
+        splitStrategy === "bySentence" || (splitStrategy === "smart" && seg.spokenText.length > 100);
+      if (!shouldSplit) {
+        splitOut.push(seg);
+        continue;
+      }
+      const parts = seg.spokenText.match(sentRe);
+      if (!parts || parts.length === 0) {
+        splitOut.push(seg);
+      } else {
+        const consumed = parts.join("");
+        const tail = seg.spokenText.slice(consumed.length).trim();
+        for (const p of parts) {
+          if (p.trim()) splitOut.push({ ...seg, spokenText: p.trim() });
+        }
+        if (tail) splitOut.push({ ...seg, spokenText: tail });
+      }
+    }
+
+    const counts = new Map<string, number>();
+    const order: string[] = [];
+    for (const s of splitOut) {
+      if (!counts.has(s.speaker)) order.push(s.speaker);
+      counts.set(s.speaker, (counts.get(s.speaker) ?? 0) + 1);
+    }
+    const existingSet = new Set(existing);
+    const speakers: ImportedSpeakerSummary[] = order.map((name) => ({
+      rawName: name,
+      normalizedName: name,
+      segmentCount: counts.get(name) ?? 0,
+      isExistingInCast: existingSet.has(name),
+    }));
+    const previewMarkdown = rebuildScriptMarkdown(
+      splitOut.map((s) => ({
+        sectionTitle: s.sectionTitle ?? null,
+        speaker: s.speaker,
+        spokenText: s.spokenText,
+        directives: s.directives,
+      })),
+    );
+    return {
+      segments: splitOut,
+      speakers,
+      previewMarkdown,
+      detectedFormat,
+      warnings: splitOut.length === 0 ? ["未从导入文本中识别出有效台词段落"] : [],
+    };
+  }
+  async previewTextImport(params: {
+    projectId?: string;
+    rawText?: string;
+    filePath?: string;
+    splitStrategy?: SplitStrategy;
+  }): Promise<TextImportPreview> {
+    const text = params.rawText ?? "";
+    if (!text.trim()) throw new Error("请粘贴文本或选择要导入的文件");
+    return this.parseFixtureImport(text, params.projectId, params.splitStrategy ?? "smart");
+  }
+  async aiFormatImportText(params: {
+    projectId?: string;
+    rawText?: string;
+    filePath?: string;
+    splitStrategy?: SplitStrategy;
+  }): Promise<TextImportPreview> {
+    if (!this.settings.ai?.baseUrl.trim() || !this.settings.ai?.model.trim()) {
+      throw new Error("请先在设置中配置 AI 服务地址与模型");
+    }
+    const text = params.rawText ?? "";
+    return this.parseFixtureImport(text, params.projectId, params.splitStrategy ?? "smart", "markdown");
+  }
+  async applyTextImport(params: {
+    projectId: string;
+    segments: ScriptSegmentDraft[];
+    speakerMappings: Record<string, string>;
+    writeMode: TextImportWriteMode;
+  }): Promise<WorkbenchSnapshot> {
+    const proj = this.projects[params.projectId];
+    if (!proj) throw new Error(`Project not found: ${params.projectId}`);
+    const fallbackVoiceId =
+      proj.config.cast[proj.config.defaultSpeaker]?.voiceID ??
+      Object.values(proj.config.cast)[0]?.voiceID ??
+      this.voices[0]?.id;
+
+    const existingDrafts =
+      params.writeMode === "append"
+        ? parseScriptMarkdown(
+            proj.rawScript,
+            proj.config.defaultSpeaker,
+            this.settings.pronunciation,
+            proj.config.pronunciation,
+          ).segments.map((s) => ({
+            sectionTitle: s.sectionTitle ?? null,
+            speaker: s.speaker,
+            spokenText: s.spokenText,
+            directives: s.directives,
+          }))
+        : [];
+
+    for (const seg of params.segments) {
+      const mapped = params.speakerMappings[seg.speaker]?.trim() || seg.speaker;
+      if (!proj.config.cast[mapped] && fallbackVoiceId) {
+        proj.config.cast[mapped] = { voiceID: fallbackVoiceId, speed: null, instruct: null };
+      }
+      existingDrafts.push({
+        sectionTitle: seg.sectionTitle ?? null,
+        speaker: mapped,
+        spokenText: seg.spokenText,
+        directives: seg.directives ?? {},
+      });
+    }
+    proj.rawScript = rebuildScriptMarkdown(existingDrafts);
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
+  }
+  async createProjectFromImport(params: {
+    name: string;
+    defaultVoiceId: string;
+    segments: ScriptSegmentDraft[];
+    speakerMappings: Record<string, string>;
+  }): Promise<WorkbenchSnapshot> {
+    const created = await this.createProject({
+      name: params.name,
+      defaultVoiceId: params.defaultVoiceId,
+    });
+    return this.applyTextImport({
+      projectId: created.config.id,
+      segments: params.segments,
+      speakerMappings: params.speakerMappings,
+      writeMode: "replace",
+    });
+  }
+  async buildAiImportPrompt(projectId?: string): Promise<string> {
+    const { defaultSpeaker, existing } = this.getExistingSpeakersForProject(projectId);
+    return `请将以下文本整理为适合配音朗读的纯文本剧本格式（[@角色名] 台词，旁白归属 [@${defaultSpeaker}]），优先复用已有角色：${existing.join("、")}。不要输出 [情绪] 或 [停顿]。`;
   }
 }
 
