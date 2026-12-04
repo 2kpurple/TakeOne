@@ -317,6 +317,11 @@ export interface TextImportPreview {
   warnings: string[];
 }
 
+export interface InsertSegmentResult {
+  snapshot: WorkbenchSnapshot;
+  insertedSegmentId: string;
+}
+
 export interface TakeOneSettings {
   schemaVersion: number;
   modelsDirectoryPath?: string | null;

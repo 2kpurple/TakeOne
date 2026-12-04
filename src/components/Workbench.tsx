@@ -57,7 +57,6 @@ interface WorkbenchProps {
   projectQueue?: ProjectRenderQueueState;
   hasAlignerModel: boolean;
   onToggleInspector: () => void;
-  onSaveRawScript: (rawScript: string) => Promise<void>;
   onUpdateSegment: (params: {
     segmentId: string;
     speaker: string;
@@ -65,6 +64,12 @@ interface WorkbenchProps {
     directives: SegmentDirectives;
   }) => Promise<void>;
   onAddSegment: (speaker: string, spokenText: string) => Promise<void>;
+  onInsertOrSplitSegment: (params: {
+    afterSegmentId: string;
+    updatedCurrentText?: string | null;
+    speaker: string;
+    newSpokenText: string;
+  }) => Promise<string | null>;
   onDeleteSegment: (segmentId: string) => Promise<void>;
   onUpsertCastAssignment: (params: {
     speaker: string;
@@ -260,9 +265,9 @@ export function Workbench({
   projectQueue,
   hasAlignerModel,
   onToggleInspector,
-  onSaveRawScript,
   onUpdateSegment,
   onAddSegment,
+  onInsertOrSplitSegment,
   onDeleteSegment,
   onUpsertCastAssignment,
   onRenameSpeaker,
@@ -285,12 +290,19 @@ export function Workbench({
   onRevealPath,
   onOpenTextImport,
 }: WorkbenchProps) {
-  const [mode, setMode] = useState<"script" | "markdown">("script");
   const [filter, setFilter] = useState<FilterKind>("all");
   const [selectedSegId, setSelectedSegId] = useState<string>(snapshot.cards[0]?.id ?? "");
   const [editingSegId, setEditingSegId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
-  const [rawDraft, setRawDraft] = useState(snapshot.rawScript);
+  const [inlineDirectivePopover, setInlineDirectivePopover] = useState<{
+    kind: "speed" | "emotion";
+    segmentId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [inlineEmotionDraft, setInlineEmotionDraft] = useState("");
+  const inlineDirectiveRef = useRef<HTMLDivElement | null>(null);
+  const skipBlurSaveRef = useRef(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -477,6 +489,16 @@ export function Workbench({
         }
         setSpeakerMenu(null);
       }
+      if (inlineDirectivePopover) {
+        if (
+          inlineDirectiveRef.current?.contains(target) ||
+          target.closest('[data-testid="card-speed-chip"]') ||
+          target.closest('[data-testid="card-emotion-chip"]')
+        ) {
+          return;
+        }
+        setInlineDirectivePopover(null);
+      }
       if (selectionMenu) {
         if (selectionMenuRef.current?.contains(target)) {
           return;
@@ -486,7 +508,7 @@ export function Workbench({
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [castPopover, castAddPopover, projectRulesPopover, queuePopoverOpen, speakerMenu, selectionMenu]);
+  }, [castPopover, castAddPopover, projectRulesPopover, queuePopoverOpen, speakerMenu, inlineDirectivePopover, selectionMenu]);
 
   useEffect(() => {
     if (!castPopover) return;
@@ -524,9 +546,8 @@ export function Workbench({
   }, [onOpenTextImport]);
 
   useEffect(() => {
-    setRawDraft(snapshot.rawScript);
     setMastering(snapshot.config.mastering);
-  }, [snapshot.config.id, snapshot.rawScript, snapshot.config.mastering]);
+  }, [snapshot.config.id, snapshot.config.mastering]);
 
   useEffect(() => {
     if (!snapshot.cards.some((c) => c.id === selectedSegId)) {
@@ -749,6 +770,7 @@ export function Workbench({
         setProjectRulesPopover(null);
         setQueuePopoverOpen(false);
         setSpeakerMenu(null);
+        setInlineDirectivePopover(null);
         setExportOpen(false);
         setEditingSegId(null);
         return;
@@ -916,8 +938,12 @@ export function Workbench({
       <div
         className="segment-text"
         onContextMenu={(e) => handleSegmentTextContextMenu(e, card)}
-        onDoubleClick={() => {
+        onClick={(e) => {
           if (isCardLocked) return;
+          const sel = window.getSelection()?.toString() ?? "";
+          if (sel.trim().length > 0) return;
+          if ((e.target as HTMLElement | null)?.closest(".pron-token")) return;
+          setSelectedSegId(card.id);
           setEditingSegId(card.id);
           setEditDraft(card.spokenText);
         }}
@@ -1013,23 +1039,6 @@ export function Workbench({
           <div className="topbar-subtitle">
             {snapshot.readyCount}/{snapshot.cards.length} 段已就绪 · 约 {formatClock(snapshot.estimatedTotalDurationMs)}
           </div>
-        </div>
-
-        <div className="segmented-pill">
-          <button
-            className={`segmented-btn ${mode === "script" ? "active" : ""}`}
-            onClick={() => setMode("script")}
-            data-testid="mode-script-btn"
-          >
-            剧本
-          </button>
-          <button
-            className={`segmented-btn ${mode === "markdown" ? "active" : ""}`}
-            onClick={() => setMode("markdown")}
-            data-testid="mode-markdown-btn"
-          >
-            剧本原文
-          </button>
         </div>
 
         <div className="topbar-actions">
@@ -1226,7 +1235,6 @@ export function Workbench({
                           key={`${item.stage}-${item.segmentId}`}
                           className={`queue-item ${item.status !== "queued" ? "active" : ""}`}
                           onClick={() => {
-                            setMode("script");
                             setSelectedSegId(item.segmentId);
                             rowRefs.current[item.segmentId]?.scrollIntoView({
                               behavior: "smooth",
@@ -1425,8 +1433,6 @@ export function Workbench({
             </div>
           </div>
 
-          {mode === "script" ? (
-            <>
               <div className="filter-strip" data-testid="filter-strip">
                 <div className="filter-pills">
                   <button
@@ -1625,6 +1631,71 @@ export function Workbench({
                                     <ChevronDown size={11} style={{ opacity: 0.65 }} />
                                   </button>
 
+                                  <button
+                                    type="button"
+                                    className={`speaker-chip clickable ${
+                                      card.directives.speed && Math.abs(card.directives.speed - 1) > 0.01
+                                        ? "custom"
+                                        : ""
+                                    }`}
+                                    disabled={isSegLocked}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (isSegLocked) return;
+                                      setSelectedSegId(card.id);
+                                      const rect = e.currentTarget.getBoundingClientRect();
+                                      setSpeakerMenu(null);
+                                      setInlineDirectivePopover({
+                                        kind: "speed",
+                                        segmentId: card.id,
+                                        x: Math.max(12, Math.min(window.innerWidth - 180, rect.left)),
+                                        y:
+                                          rect.bottom + 6 + 220 > window.innerHeight
+                                            ? Math.max(12, rect.top - 220 - 6)
+                                            : rect.bottom + 6,
+                                      });
+                                    }}
+                                    data-testid="card-speed-chip"
+                                    data-segment-id={card.id}
+                                  >
+                                    <span>
+                                      {card.directives.speed != null
+                                        ? `${card.directives.speed.toFixed(2).replace(/\.?0+$/, "")}x`
+                                        : "语速"}
+                                    </span>
+                                    <ChevronDown size={10} style={{ opacity: 0.65 }} />
+                                  </button>
+
+                                  {!card.resolvedVoiceIsCloned && (
+                                    <button
+                                      type="button"
+                                      className="speaker-chip clickable"
+                                      disabled={isSegLocked}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (isSegLocked) return;
+                                        setSelectedSegId(card.id);
+                                        setInlineEmotionDraft(card.directives.emotion ?? "");
+                                        const rect = e.currentTarget.getBoundingClientRect();
+                                        setSpeakerMenu(null);
+                                        setInlineDirectivePopover({
+                                          kind: "emotion",
+                                          segmentId: card.id,
+                                          x: Math.max(12, Math.min(window.innerWidth - 220, rect.left)),
+                                          y:
+                                            rect.bottom + 6 + 230 > window.innerHeight
+                                              ? Math.max(12, rect.top - 230 - 6)
+                                              : rect.bottom + 6,
+                                        });
+                                      }}
+                                      data-testid="card-emotion-chip"
+                                      data-segment-id={card.id}
+                                    >
+                                      <span>{card.directives.emotion || "情绪"}</span>
+                                      <ChevronDown size={10} style={{ opacity: 0.65 }} />
+                                    </button>
+                                  )}
+
                                   {isActivelyPlaying && (
                                     <span className="eq-bars" aria-label="播放中">
                                       <span className="eq-bar" />
@@ -1713,41 +1784,89 @@ export function Workbench({
                                 </div>
 
                                 {editingSegId === card.id ? (
-                                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                                    <textarea
-                                      className="field-input"
-                                      rows={3}
-                                      style={{ fontSize: 14, lineHeight: 1.6 }}
-                                      value={editDraft}
-                                      onChange={(e) => setEditDraft(e.target.value)}
-                                      autoFocus
-                                      data-testid={`edit-textarea-${card.id}`}
-                                    />
-                                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                                      <button
-                                        className="btn-secondary"
-                                        onClick={() => setEditingSegId(null)}
-                                      >
-                                        取消
-                                      </button>
-                                      <button
-                                        className="btn-primary"
-                                        onClick={async () => {
-                                          await onUpdateSegment({
-                                            segmentId: card.id,
-                                            speaker: card.speaker,
-                                            spokenText: editDraft,
-                                            directives: card.directives,
-                                          });
-                                          setEditingSegId(null);
-                                        }}
-                                        data-testid={`save-seg-${card.id}`}
-                                      >
-                                        <Check size={12} />
-                                        <span>保存台词</span>
-                                      </button>
-                                    </div>
-                                  </div>
+                                  <textarea
+                                    className="field-input"
+                                    rows={Math.min(5, Math.max(1, Math.ceil(editDraft.length / 36)))}
+                                    style={{
+                                      fontSize: 14,
+                                      lineHeight: 1.6,
+                                      padding: "6px 8px",
+                                      resize: "none",
+                                    }}
+                                    value={editDraft}
+                                    onChange={(e) => setEditDraft(e.target.value)}
+                                    onBlur={() => {
+                                      if (skipBlurSaveRef.current) {
+                                        skipBlurSaveRef.current = false;
+                                        return;
+                                      }
+                                      const trimmed = editDraft.trim();
+                                      if (trimmed && trimmed !== card.spokenText.trim()) {
+                                        void onUpdateSegment({
+                                          segmentId: card.id,
+                                          speaker: card.speaker,
+                                          spokenText: trimmed,
+                                          directives: card.directives,
+                                        });
+                                      }
+                                      setEditingSegId(null);
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (e.nativeEvent.isComposing) return;
+                                      if (e.key === "Escape") {
+                                        e.preventDefault();
+                                        skipBlurSaveRef.current = true;
+                                        setEditingSegId(null);
+                                        return;
+                                      }
+                                      if (e.key === "Enter" && !e.shiftKey) {
+                                        e.preventDefault();
+                                        const cursor = e.currentTarget.selectionStart ?? editDraft.length;
+                                        const before = editDraft.slice(0, cursor).trim();
+                                        const after = editDraft.slice(cursor).trim();
+                                        if (!before && !after) return;
+                                        skipBlurSaveRef.current = true;
+                                        const nextSpoken = after || " ";
+                                        void onInsertOrSplitSegment({
+                                          afterSegmentId: card.id,
+                                          updatedCurrentText:
+                                            before && before !== card.spokenText.trim() ? before : null,
+                                          speaker: card.speaker,
+                                          newSpokenText: nextSpoken,
+                                        }).then((newId) => {
+                                          if (newId) {
+                                            setSelectedSegId(newId);
+                                            setEditingSegId(newId);
+                                            setEditDraft(after);
+                                          } else {
+                                            setEditingSegId(null);
+                                          }
+                                        });
+                                        return;
+                                      }
+                                      if (
+                                        e.key === "Backspace" &&
+                                        editDraft.length === 0 &&
+                                        snapshot.cards.length > 1
+                                      ) {
+                                        e.preventDefault();
+                                        skipBlurSaveRef.current = true;
+                                        const curIdx = snapshot.cards.findIndex((c) => c.id === card.id);
+                                        const prevCard = curIdx > 0 ? snapshot.cards[curIdx - 1] : null;
+                                        void onDeleteSegment(card.id).then(() => {
+                                          if (prevCard) {
+                                            setSelectedSegId(prevCard.id);
+                                            setEditingSegId(prevCard.id);
+                                            setEditDraft(prevCard.spokenText);
+                                          } else {
+                                            setEditingSegId(null);
+                                          }
+                                        });
+                                      }
+                                    }}
+                                    autoFocus
+                                    data-testid={`edit-textarea-${card.id}`}
+                                  />
                                 ) : (
                                   renderCardText(card)
                                 )}
@@ -1882,54 +2001,6 @@ export function Workbench({
                   </button>
                 </div>
               </div>
-            </>
-          ) : (
-            /* Raw Markdown Editor View */
-            <div style={{ flex: 1, display: "flex", flexDirection: "column", padding: 18, gap: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--text-secondary)" }}>
-                    纯文本剧本编辑器（同步至 script.json）{rawDraft !== snapshot.rawScript ? " · 未保存" : ""}
-                  </span>
-                  <span style={{ fontSize: 11, color: "var(--text-tertiary)" }} data-testid="raw-script-syntax-hint">
-                    格式：# 章节标题 · [@角色名] 台词（保存后自动更新结构化剧本）
-                  </span>
-                </div>
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button
-                    className="btn-secondary"
-                    disabled={isProjectBusy || rawDraft === snapshot.rawScript}
-                    onClick={() => setRawDraft(snapshot.rawScript)}
-                  >
-                    <RotateCcw size={12} /> 还原
-                  </button>
-                  <button
-                    className="btn-primary"
-                    disabled={isProjectBusy || rawDraft === snapshot.rawScript}
-                    onClick={() => void onSaveRawScript(rawDraft)}
-                    data-testid="save-raw-script-btn"
-                  >
-                    <Check size={12} /> 保存并同步
-                  </button>
-                </div>
-              </div>
-              <textarea
-                className="field-input"
-                style={{
-                  flex: 1,
-                  fontFamily: "var(--font-mono)",
-                  fontSize: 13,
-                  lineHeight: 1.7,
-                  padding: 14,
-                  resize: "none",
-                }}
-                disabled={isProjectBusy}
-                value={rawDraft}
-                onChange={(e) => setRawDraft(e.target.value)}
-                data-testid="raw-script-textarea"
-              />
-            </div>
-          )}
         </div>
 
         {/* Right De-Formified Inspector */}
@@ -3059,6 +3130,142 @@ export function Workbench({
                 </button>
               </div>
             </div>
+        );
+      })()}
+      {inlineDirectivePopover && (() => {
+        const seg = snapshot.cards.find((c) => c.id === inlineDirectivePopover.segmentId);
+        if (!seg) return null;
+
+        if (inlineDirectivePopover.kind === "speed") {
+          const presets = [0.85, 0.9, 1.0, 1.1, 1.15, 1.25];
+          return (
+            <div
+              ref={inlineDirectiveRef}
+              className="pron-popover speaker-menu-popover"
+              style={{
+                position: "fixed",
+                left: inlineDirectivePopover.x,
+                top: inlineDirectivePopover.y,
+                width: 170,
+                zIndex: 80,
+              }}
+              data-testid="inline-speed-popover"
+            >
+              <div className="speaker-menu-list">
+                <button
+                  type="button"
+                  className={`speaker-menu-item ${seg.directives.speed == null ? "active" : ""}`}
+                  onClick={() => {
+                    void onUpdateSegment({
+                      segmentId: seg.id,
+                      speaker: seg.speaker,
+                      spokenText: seg.spokenText,
+                      directives: { ...seg.directives, speed: null },
+                    });
+                    setInlineDirectivePopover(null);
+                  }}
+                  data-testid="inline-speed-default"
+                >
+                  <span style={{ flex: 1, textAlign: "left" }}>跟随角色默认</span>
+                  {seg.directives.speed == null && <Check size={12} style={{ color: "var(--accent)" }} />}
+                </button>
+                {presets.map((val) => {
+                  const active =
+                    seg.directives.speed != null && Math.abs(seg.directives.speed - val) < 0.01;
+                  return (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`speaker-menu-item ${active ? "active" : ""}`}
+                      onClick={() => {
+                        void onUpdateSegment({
+                          segmentId: seg.id,
+                          speaker: seg.speaker,
+                          spokenText: seg.spokenText,
+                          directives: { ...seg.directives, speed: val },
+                        });
+                        setInlineDirectivePopover(null);
+                      }}
+                      data-testid={`inline-speed-${val}`}
+                    >
+                      <span style={{ flex: 1, textAlign: "left", fontFamily: "var(--font-mono)" }}>
+                        {val.toFixed(2).replace(/\.?0+$/, "")}x
+                      </span>
+                      {active && <Check size={12} style={{ color: "var(--accent)" }} />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        }
+
+        const emotions = ["沉稳", "热情", "兴奋", "悲伤", "轻声"];
+        const saveEmotion = (val: string | null) => {
+          void onUpdateSegment({
+            segmentId: seg.id,
+            speaker: seg.speaker,
+            spokenText: seg.spokenText,
+            directives: { ...seg.directives, emotion: val },
+          });
+          setInlineDirectivePopover(null);
+        };
+        return (
+          <div
+            ref={inlineDirectiveRef}
+            className="pron-popover speaker-menu-popover"
+            style={{
+              position: "fixed",
+              left: inlineDirectivePopover.x,
+              top: inlineDirectivePopover.y,
+              width: 210,
+              zIndex: 80,
+            }}
+            data-testid="inline-emotion-popover"
+          >
+            <div className="speaker-menu-list">
+              <button
+                type="button"
+                className={`speaker-menu-item ${!seg.directives.emotion ? "active" : ""}`}
+                onClick={() => saveEmotion(null)}
+              >
+                <span style={{ flex: 1, textAlign: "left" }}>跟随角色默认</span>
+                {!seg.directives.emotion && <Check size={12} style={{ color: "var(--accent)" }} />}
+              </button>
+              {emotions.map((em) => (
+                <button
+                  key={em}
+                  type="button"
+                  className={`speaker-menu-item ${seg.directives.emotion === em ? "active" : ""}`}
+                  onClick={() => saveEmotion(em)}
+                >
+                  <span style={{ flex: 1, textAlign: "left" }}>{em}</span>
+                  {seg.directives.emotion === em && <Check size={12} style={{ color: "var(--accent)" }} />}
+                </button>
+              ))}
+            </div>
+            <div className="cast-divider" />
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                className="field-input"
+                placeholder="自定义情绪..."
+                value={inlineEmotionDraft}
+                onChange={(e) => setInlineEmotionDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    saveEmotion(inlineEmotionDraft.trim() || null);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => saveEmotion(inlineEmotionDraft.trim() || null)}
+              >
+                确定
+              </button>
+            </div>
+          </div>
         );
       })()}
     </div>

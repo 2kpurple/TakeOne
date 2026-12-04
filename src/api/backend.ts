@@ -11,6 +11,7 @@ import type {
   EnqueueRenderResult,
   ExportResult,
   ImportedSpeakerSummary,
+  InsertSegmentResult,
   MasteringConfig,
   ModelDownloadMirror,
   ModelFamilyParams,
@@ -71,6 +72,13 @@ export interface TakeOneBackend {
     directives: SegmentDirectives;
   }): Promise<WorkbenchSnapshot>;
   addSegment(projectId: string, speaker: string, spokenText: string): Promise<WorkbenchSnapshot>;
+  insertOrSplitSegment(params: {
+    projectId: string;
+    afterSegmentId: string;
+    updatedCurrentText?: string | null;
+    speaker: string;
+    newSpokenText: string;
+  }): Promise<InsertSegmentResult>;
   deleteSegment(projectId: string, segmentId: string): Promise<WorkbenchSnapshot>;
   upsertCastAssignment(params: {
     projectId: string;
@@ -246,6 +254,15 @@ class TauriBackend implements TakeOneBackend {
   }
   addSegment(projectId: string, speaker: string, spokenText: string) {
     return invoke<WorkbenchSnapshot>("add_segment", { projectId, speaker, spokenText });
+  }
+  insertOrSplitSegment(params: {
+    projectId: string;
+    afterSegmentId: string;
+    updatedCurrentText?: string | null;
+    speaker: string;
+    newSpokenText: string;
+  }) {
+    return invoke<InsertSegmentResult>("insert_or_split_segment", params);
   }
   deleteSegment(projectId: string, segmentId: string) {
     return invoke<WorkbenchSnapshot>("delete_segment", { projectId, segmentId });
@@ -1944,6 +1961,48 @@ class BrowserFixtureBackend implements TakeOneBackend {
     proj.rawScript = rebuildScriptMarkdown(drafts);
     proj.config.updatedAt = new Date().toISOString();
     return this.buildSnapshot(proj);
+  }
+
+  async insertOrSplitSegment(params: {
+    projectId: string;
+    afterSegmentId: string;
+    updatedCurrentText?: string | null;
+    speaker: string;
+    newSpokenText: string;
+  }): Promise<InsertSegmentResult> {
+    this.assertProjectStructuralMutable(params.projectId);
+    const proj = this.projects[params.projectId];
+    const resolvedSpeaker = params.speaker.trim()
+      ? validateSpeakerName(params.speaker)
+      : proj.config.defaultSpeaker;
+    const parsed = parseScriptMarkdown(
+      proj.rawScript,
+      proj.config.defaultSpeaker,
+      this.settings.pronunciation,
+      proj.config.pronunciation,
+    );
+    const idx = parsed.segments.findIndex((s) => s.id === params.afterSegmentId);
+    if (idx < 0) throw new Error(`Segment not found: ${params.afterSegmentId}`);
+    const drafts: FixtureSegmentDraft[] = parsed.segments.map((seg, i) => ({
+      sectionTitle: seg.sectionTitle,
+      speaker: seg.speaker,
+      spokenText:
+        i === idx && params.updatedCurrentText !== undefined && params.updatedCurrentText !== null
+          ? params.updatedCurrentText
+          : seg.spokenText,
+      directives: seg.directives,
+    }));
+    drafts.splice(idx + 1, 0, {
+      sectionTitle: drafts[idx].sectionTitle,
+      speaker: resolvedSpeaker,
+      spokenText: params.newSpokenText,
+      directives: {},
+    });
+    proj.rawScript = rebuildScriptMarkdown(drafts);
+    proj.config.updatedAt = new Date().toISOString();
+    const snapshot = this.buildSnapshot(proj);
+    const insertedSegmentId = snapshot.cards[idx + 1]?.id ?? "";
+    return { snapshot, insertedSegmentId };
   }
 
   async deleteSegment(projectId: string, segmentId: string) {

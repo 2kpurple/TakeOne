@@ -412,13 +412,6 @@ export function App() {
             projectQueue={selectedProjectId ? queueByProject.get(selectedProjectId) : undefined}
             hasAlignerModel={hasAlignerModel}
             onToggleInspector={() => setInspectorOpen((v) => !v)}
-            onSaveRawScript={async (raw) => {
-              const snap = await runSafe(() => backend.saveRawScript(snapshot.config.id, raw));
-              if (snap) {
-                setSnapshot(snap);
-                await refreshProjectsList();
-              }
-            }}
             onUpdateSegment={async (params) => {
               const snap = await runSafe(() =>
                 backend.updateSegment({ projectId: snapshot.config.id, ...params }),
@@ -436,6 +429,15 @@ export function App() {
                 setSnapshot(snap);
                 await refreshProjectsList();
               }
+            }}
+            onInsertOrSplitSegment={async (params) => {
+              const res = await runSafe(() =>
+                backend.insertOrSplitSegment({ projectId: snapshot.config.id, ...params }),
+              );
+              if (!res) return null;
+              setSnapshot(res.snapshot);
+              await refreshProjectsList();
+              return res.insertedSegmentId;
             }}
             onDeleteSegment={async (segmentId) => {
               const snap = await runSafe(() =>
