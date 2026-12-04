@@ -42,10 +42,10 @@ TakeOne 当前仅支持在工作台手写 `script.md`、编辑单句卡片，或
 
 适合小说章节、公众号长文、采访逐字稿等非结构化文本，自动区分对话与旁白。
 
-- **内置 OpenAI 兼容 LLM 解析**
-  - 在全局设置（[SettingsModal.tsx](../src/components/SettingsModal.tsx) 与 `TakeOneSettings`）新增「AI 文本解析」配置项，包含 `baseUrl`、`apiKey`、`model`，并提供连通性测试。
-  - 导入弹窗提供「AI 智能解析」开关（未配置 API 时引导前往设置）。开启后由后端 `takeone-core` 复用现有 `reqwest` 客户端调用 `/v1/chat/completions`。
-  - 系统提示词严格约束输出格式，仅允许输出 `# 章节标题` 与 `[@角色名] 台词` 段落，明确禁止输出 `[情绪]`、`[停顿]` 或额外解释文字。输出结果会再过一遍 `ScriptParser` 校验与角色名清洗，然后进入同一套预览界面。
+- **内置全局 AI 服务模块（OpenAI 兼容）**
+  - 在 `crates/takeone-core/src/ai/mod.rs` 抽象独立的全局 AI 客户端模块（复用现有 `reqwest`），统一封装 `AiProviderSettings`、`/v1/chat/completions` 请求、超时与错误映射以及连通性测试。该模块不绑定文本导入业务，后续多音字校对、台词润色、音色人设生成等场景均可直接复用。
+  - 在全局设置（[SettingsModal.tsx](../src/components/SettingsModal.tsx) 与 `TakeOneSettings`）新增全局「AI 服务」配置项，包含 `baseUrl`、`apiKey`、`model` 与连通性测试按钮。
+  - 导入弹窗提供「AI 智能解析」开关（未配置全局 AI 服务时引导前往设置）。开启后由导入编排层调用全局 AI 模块，通过严格约束格式的系统提示词将文本转换为 `# 章节标题` 与 `[@角色名] 台词` 段落，明确禁止输出 `[情绪]`、`[停顿]` 或额外解释文字。输出结果会再过一遍 `ScriptParser` 校验与角色名清洗，然后进入同一套预览界面。
 - **外部 Agent 协作**
   - 导入弹窗提供「复制 AI 格式化 Prompt」按钮。生成的 Prompt 自动包含 TakeOne `script.md` 语法规范，以及当前项目 `cast` 中已有的角色名列表（引导外部 Agent 优先复用已有角色名）。
   - 用户用外部工具（Claude、ChatGPT、Cursor 等）生成结果后，可直接粘贴回导入弹窗，或由外部 Agent 直接写入项目目录下的 `script.md`，触发 [lib.rs](../src-tauri/src/lib.rs#L61) 现有的文件监听热重载。
@@ -68,23 +68,28 @@ TakeOne 当前仅支持在工作台手写 `script.md`、编辑单句卡片，或
 
 ### 1. Rust 核心类型（`crates/takeone-core`）
 
-新增模块 `crates/takeone-core/src/domain/importer.rs` 与编排方法（落在 `ProjectOrchestrator`）：
+新增全局 AI 模块 `crates/takeone-core/src/ai/mod.rs`：
+
+- `AiProviderSettings`（作为全局 `ai` 字段挂载到 `TakeOneSettings`）：`base_url: String`、`api_key: String`、`model: String`
+- `AiChatClient`：封装通用 `chat_completion(system_prompt, user_prompt)` 与 `test_connection()` 方法，供各业务模块复用。
+
+新增导入模块 `crates/takeone-core/src/domain/importer.rs` 与编排方法（落在 `ProjectOrchestrator`）：
 
 - `SplitStrategy`：`Smart`（默认）| `BySentence` | `PreserveParagraphs`
 - `TextImportWriteMode`：`Replace` | `Append`
 - `ImportedSpeakerSummary`：`raw_name`、`normalized_name`、`segment_count`、`is_existing_in_cast`
 - `TextImportPreview`：`segments: Vec<ScriptSegmentDraft>`、`speakers: Vec<ImportedSpeakerSummary>`、`preview_markdown: String`、`detected_format: String`、`warnings: Vec<String>`
-- `LlmImportSettings`（挂载到 `TakeOneSettings`）：`base_url: String`、`api_key: String`、`model: String`
 
 ### 2. Tauri Commands（`src-tauri/src/lib.rs`）
 
+- `test_ai_connection(settings)`：全局 AI 服务连通性测试。
 - `preview_text_import(raw_text, file_path?, split_strategy, existing_speakers)`：读取文本或本地文件，执行确定性解析并返回 `TextImportPreview`。
-- `ai_format_import_text(raw_text, existing_speakers, split_strategy)`：读取全局 `LlmImportSettings`，调用 OpenAI 兼容接口将非结构化文本转为规范 `script.md` 后返回 `TextImportPreview`。
+- `ai_format_import_text(raw_text, existing_speakers, split_strategy)`：读取全局 `AiProviderSettings` 并调用全局 `AiChatClient`，将非结构化文本转为规范 `script.md` 后返回 `TextImportPreview`。
 - `apply_text_import(project_id, preview_markdown, speaker_mappings, write_mode)`：在 `MutationScope::ProjectStructural` 锁内同步更新 `project.json` 的 `cast` 与 `script.md`，返回最新 `WorkbenchSnapshot`。
 - `build_ai_import_prompt(existing_speakers)`：生成包含 `script.md` 语法与当前角色表的可复制 Prompt。
 
 ## 四、实施顺序与验证计划
 
 1. **核心解析与测试（`crates/takeone-core`）**：实现 `.txt` / `.md` / `.srt` / `.vtt` / `.ass` 解析器、防误判阈值、角色名清洗、智能分段与 `apply_text_import` 原子落盘，覆盖单元测试并通过 `cargo test --offline --target-dir ./tmp/cargo-target -p takeone-core`。
-2. **LLM 客户端与 Tauri 接口（`crates/takeone-core` + `src-tauri`）**：扩展 `TakeOneSettings` 的 `llm` 字段，实现 OpenAI 兼容请求与 4 个 Tauri Commands，通过 `cargo check --offline --target-dir ./tmp/cargo-target`。
-3. **前端弹窗、拖拽与设置页（`src/`）**：在 `SettingsModal.tsx` 增加 LLM 配置；新建文本导入弹窗并接入新建项目与工作台工具栏，支持文件拖放、分段切换、AI 解析、Prompt 复制、角色映射与预览确认。通过 `./node_modules/.bin/tsc --noEmit`、`./node_modules/.bin/vite build --config vite.config.mjs --configLoader native --outDir ./tmp/dist` 与 Playwright E2E 验证。
+2. **全局 AI 模块与 Tauri 接口（`crates/takeone-core` + `src-tauri`）**：新增 `crates/takeone-core/src/ai/mod.rs` 全局 AI 客户端，扩展 `TakeOneSettings` 的 `ai` 字段，实现全局测试命令与导入 Commands，通过 `cargo check --offline --target-dir ./tmp/cargo-target`。
+3. **前端弹窗、拖拽与设置页（`src/`）**：在 `SettingsModal.tsx` 增加全局「AI 服务」配置；新建文本导入弹窗并接入新建项目与工作台工具栏，支持文件拖放、分段切换、AI 解析、Prompt 复制、角色映射与预览确认。通过 `./node_modules/.bin/tsc --noEmit`、`./node_modules/.bin/vite build --config vite.config.mjs --configLoader native --outDir ./tmp/dist` 与 Playwright E2E 验证。
