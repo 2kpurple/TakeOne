@@ -323,7 +323,8 @@ export function Workbench({
     kind: "speed" | "emotion";
     segmentId: string;
     x: number;
-    y: number;
+    top?: number;
+    bottom?: number;
   } | null>(null);
   const [inlineEmotionDraft, setInlineEmotionDraft] = useState("");
   const inlineDirectiveRef = useRef<HTMLDivElement | null>(null);
@@ -381,7 +382,8 @@ export function Workbench({
     segmentId: string;
     currentSpeaker: string;
     x: number;
-    y: number;
+    top?: number;
+    bottom?: number;
   } | null>(null);
   const [quickSpeakerDraft, setQuickSpeakerDraft] = useState<string>("");
 
@@ -1752,15 +1754,12 @@ export function Workbench({
                                       setSelectedSegId(card.id);
                                       const rect = e.currentTarget.getBoundingClientRect();
                                       const menuW = 248;
-                                      const menuH = 260;
+                                      const estH = 220;
                                       const x = Math.max(
                                         12,
                                         Math.min(window.innerWidth - menuW - 12, rect.left),
                                       );
-                                      const y =
-                                        rect.bottom + 6 + menuH > window.innerHeight
-                                          ? Math.max(12, rect.top - menuH - 6)
-                                          : rect.bottom + 6;
+                                      const openUp = rect.bottom + 6 + estH > window.innerHeight;
                                       setQuickSpeakerDraft("");
                                       setCastPopover(null);
                                       setCastAddPopover(null);
@@ -1770,7 +1769,8 @@ export function Workbench({
                                         segmentId: card.id,
                                         currentSpeaker: card.speaker,
                                         x,
-                                        y,
+                                        top: openUp ? undefined : rect.bottom + 6,
+                                        bottom: openUp ? window.innerHeight - rect.top + 6 : undefined,
                                       });
                                     }}
                                     data-testid="card-speaker-chip"
@@ -1798,15 +1798,14 @@ export function Workbench({
                                       if (isSegLocked) return;
                                       setSelectedSegId(card.id);
                                       const rect = e.currentTarget.getBoundingClientRect();
+                                      const openUp = rect.bottom + 6 + 220 > window.innerHeight;
                                       setSpeakerMenu(null);
                                       setInlineDirectivePopover({
                                         kind: "speed",
                                         segmentId: card.id,
                                         x: Math.max(12, Math.min(window.innerWidth - 180, rect.left)),
-                                        y:
-                                          rect.bottom + 6 + 220 > window.innerHeight
-                                            ? Math.max(12, rect.top - 220 - 6)
-                                            : rect.bottom + 6,
+                                        top: openUp ? undefined : rect.bottom + 6,
+                                        bottom: openUp ? window.innerHeight - rect.top + 6 : undefined,
                                       });
                                     }}
                                     data-testid="card-speed-chip"
@@ -1831,15 +1830,14 @@ export function Workbench({
                                         setSelectedSegId(card.id);
                                         setInlineEmotionDraft(card.directives.emotion ?? "");
                                         const rect = e.currentTarget.getBoundingClientRect();
+                                        const openUp = rect.bottom + 6 + 230 > window.innerHeight;
                                         setSpeakerMenu(null);
                                         setInlineDirectivePopover({
                                           kind: "emotion",
                                           segmentId: card.id,
                                           x: Math.max(12, Math.min(window.innerWidth - 220, rect.left)),
-                                          y:
-                                            rect.bottom + 6 + 230 > window.innerHeight
-                                              ? Math.max(12, rect.top - 230 - 6)
-                                              : rect.bottom + 6,
+                                          top: openUp ? undefined : rect.bottom + 6,
+                                          bottom: openUp ? window.innerHeight - rect.top + 6 : undefined,
                                         });
                                       }}
                                       data-testid="card-emotion-chip"
@@ -3374,7 +3372,11 @@ export function Workbench({
           <div
             ref={speakerMenuRef}
             className="pron-popover speaker-menu-popover"
-            style={{ left: speakerMenu.x, top: speakerMenu.y }}
+            style={{
+              left: speakerMenu.x,
+              ...(speakerMenu.top !== undefined ? { top: speakerMenu.top } : {}),
+              ...(speakerMenu.bottom !== undefined ? { bottom: speakerMenu.bottom } : {}),
+            }}
             data-testid="card-speaker-menu"
           >
               <div className="speaker-menu-list">
@@ -3441,7 +3443,12 @@ export function Workbench({
               style={{
                 position: "fixed",
                 left: inlineDirectivePopover.x,
-                top: inlineDirectivePopover.y,
+                ...(inlineDirectivePopover.top !== undefined
+                  ? { top: inlineDirectivePopover.top }
+                  : {}),
+                ...(inlineDirectivePopover.bottom !== undefined
+                  ? { bottom: inlineDirectivePopover.bottom }
+                  : {}),
                 width: 170,
                 zIndex: 80,
               }}
@@ -3513,7 +3520,12 @@ export function Workbench({
             style={{
               position: "fixed",
               left: inlineDirectivePopover.x,
-              top: inlineDirectivePopover.y,
+              ...(inlineDirectivePopover.top !== undefined
+                ? { top: inlineDirectivePopover.top }
+                : {}),
+              ...(inlineDirectivePopover.bottom !== undefined
+                ? { bottom: inlineDirectivePopover.bottom }
+                : {}),
               width: 210,
               zIndex: 80,
             }}
