@@ -1889,10 +1889,10 @@ export function Workbench({
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                 <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
                   <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--text-secondary)" }}>
-                    {snapshot.projectDirectory}/script.json {rawDraft !== snapshot.rawScript ? "· 未保存" : ""}
+                    纯文本剧本编辑器（同步至 script.json）{rawDraft !== snapshot.rawScript ? " · 未保存" : ""}
                   </span>
                   <span style={{ fontSize: 11, color: "var(--text-tertiary)" }} data-testid="raw-script-syntax-hint">
-                    语法提示：[@角色名] 台词 [停顿 400ms] [语速 1.08] [情绪 兴奋]
+                    格式：# 章节标题 · [@角色名] 台词（保存后自动更新结构化剧本）
                   </span>
                 </div>
                 <div style={{ display: "flex", gap: 8 }}>
