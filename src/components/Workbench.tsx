@@ -1933,9 +1933,19 @@ export function Workbench({
         </div>
 
         {/* Right De-Formified Inspector */}
-        {inspectorOpen && selectedCard && (
-          <aside className="inspector" data-testid="inspector">
-            {/* 1. Top-surfaced QC Alert Card (ONLY when selected take has warnings) */}
+        <aside
+          className={`inspector ${inspectorOpen ? "open" : "collapsed"}`}
+          aria-hidden={!inspectorOpen}
+          data-testid={inspectorOpen ? "inspector" : undefined}
+        >
+          <div className="inspector-inner">
+            {!selectedCard ? (
+              <div className="inspector-empty" data-testid="inspector-empty">
+                当前剧本暂无段落。点击「+ 新增段落」或「导入文本」后，可在此查看单句试听与参数设置。
+              </div>
+            ) : (
+              <>
+                {/* 1. Top-surfaced QC Alert Card (ONLY when selected take has warnings) */}
             {selectedTake && selectedTake.qcWarnings.length > 0 && (
               <div className="inspector-card qc-alert" data-testid="inspector-qc-card">
                 <div className="card-title-row" style={{ color: "var(--status-amber)" }}>
@@ -2320,8 +2330,10 @@ export function Workbench({
               <Trash2 size={12} />
               <span>删除此段落</span>
             </button>
-          </aside>
-        )}
+              </>
+            )}
+          </div>
+        </aside>
       </div>
 
       {popoverState && (() => {
