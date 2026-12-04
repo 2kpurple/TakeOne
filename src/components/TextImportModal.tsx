@@ -95,6 +95,14 @@ export function TextImportModal({
   };
 
   useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  useEffect(() => {
     if (initialFilePath) {
       void runPreview("", initialFilePath, splitStrategy);
     }
@@ -205,7 +213,7 @@ export function TextImportModal({
     >
       <div
         className="modal-card"
-        style={{ width: 680, maxWidth: "94vw", maxHeight: "88vh", display: "flex", flexDirection: "column" }}
+        style={{ width: 700 }}
         onClick={(e) => e.stopPropagation()}
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
@@ -215,18 +223,16 @@ export function TextImportModal({
         }}
       >
         <div className="modal-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <FileText size={16} />
-            <h3 style={{ margin: 0, fontSize: 15 }}>
-              {mode === "create" ? "从文本 / 字幕新建项目" : "导入文本到剧本"}
-            </h3>
-          </div>
+          <h3 className="modal-header-title">
+            <FileText size={15} />
+            <span>{mode === "create" ? "从文本 / 字幕新建项目" : "导入文本到剧本"}</span>
+          </h3>
           <button className="icon-mini-btn" onClick={onClose} aria-label="关闭">
             <X size={15} />
           </button>
         </div>
 
-        <div style={{ overflowY: "auto", display: "flex", flexDirection: "column", gap: 12, paddingRight: 2 }}>
+        <div className="modal-body">
           {mode === "create" && (
             <div style={{ display: "grid", gridTemplateColumns: "1fr 180px", gap: 8 }}>
               <input
@@ -320,23 +326,25 @@ export function TextImportModal({
           />
 
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>分段：</span>
-              {SPLIT_LABELS.map((item) => (
-                <button
-                  key={item.value}
-                  type="button"
-                  className={`segmented-btn ${splitStrategy === item.value ? "active" : ""}`}
-                  style={{ fontSize: 12, padding: "4px 10px" }}
-                  onClick={() => {
-                    setSplitStrategy(item.value);
-                    void runPreview(rawText, filePath, item.value);
-                  }}
-                  data-testid={`import-split-${item.value}`}
-                >
-                  {item.label}
-                </button>
-              ))}
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>分段策略</span>
+              <div className="segmented-pill">
+                {SPLIT_LABELS.map((item) => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    className={`segmented-btn ${splitStrategy === item.value ? "active" : ""}`}
+                    style={{ fontSize: 12, padding: "4px 10px" }}
+                    onClick={() => {
+                      setSplitStrategy(item.value);
+                      void runPreview(rawText, filePath, item.value);
+                    }}
+                    data-testid={`import-split-${item.value}`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <button
@@ -366,29 +374,18 @@ export function TextImportModal({
           )}
 
           {preview && (
-            <div
-              style={{
-                border: "1px solid var(--border-subtle)",
-                borderRadius: 10,
-                padding: 12,
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-                background: "var(--bg-subtle)",
-              }}
-              data-testid="import-preview-panel"
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12.5 }}>
+            <div className="import-preview-panel" data-testid="import-preview-panel">
+              <div className="import-preview-head">
                 <span>
                   识别格式：<strong>{preview.detectedFormat.toUpperCase()}</strong> · 共{" "}
-                  <strong>{preview.segments.length}</strong> 段
+                  <strong style={{ fontVariantNumeric: "tabular-nums" }}>{preview.segments.length}</strong> 段
                 </span>
                 {mode === "workbench" && hasExistingSegments && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <div className="segmented-pill">
                     <button
                       type="button"
                       className={`segmented-btn ${writeMode === "append" ? "active" : ""}`}
-                      style={{ fontSize: 12, padding: "3px 9px" }}
+                      style={{ fontSize: 12, padding: "3px 10px" }}
                       onClick={() => setWriteMode("append")}
                       data-testid="import-mode-append"
                     >
@@ -397,7 +394,7 @@ export function TextImportModal({
                     <button
                       type="button"
                       className={`segmented-btn ${writeMode === "replace" ? "active" : ""}`}
-                      style={{ fontSize: 12, padding: "3px 9px" }}
+                      style={{ fontSize: 12, padding: "3px 10px" }}
                       onClick={() => setWriteMode("replace")}
                       data-testid="import-mode-replace"
                     >
@@ -408,9 +405,9 @@ export function TextImportModal({
               </div>
 
               {preview.speakers.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="import-preview-speakers">
                   <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                    识别到的角色（新角色默认自动建档，也可映射到已有角色）：
+                    识别到的角色（新角色默认自动建档，也可映射到已有角色）
                   </div>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                     {preview.speakers.map((sp) => (
@@ -422,8 +419,8 @@ export function TextImportModal({
                           gap: 6,
                           padding: "4px 8px",
                           borderRadius: 8,
-                          border: "1px solid var(--border-subtle)",
-                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-hairline)",
+                          background: "var(--bg-elevated)",
                           fontSize: 12,
                         }}
                       >
@@ -457,26 +454,9 @@ export function TextImportModal({
                 </div>
               )}
 
-              <div
-                style={{
-                  maxHeight: 190,
-                  overflowY: "auto",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
-                }}
-              >
+              <div className="import-preview-list">
                 {preview.segments.slice(0, 60).map((seg, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      padding: "6px 8px",
-                      borderRadius: 6,
-                      background: "var(--bg-surface)",
-                      fontSize: 12.5,
-                      lineHeight: 1.5,
-                    }}
-                  >
+                  <div key={idx} className="import-preview-item">
                     {seg.sectionTitle && (
                       <div style={{ fontSize: 11, color: "var(--text-tertiary)", marginBottom: 2 }}>
                         # {seg.sectionTitle}
@@ -489,7 +469,7 @@ export function TextImportModal({
                   </div>
                 ))}
                 {preview.segments.length > 60 && (
-                  <div style={{ fontSize: 11.5, color: "var(--text-tertiary)", textAlign: "center" }}>
+                  <div style={{ fontSize: 11.5, color: "var(--text-tertiary)", textAlign: "center", padding: 8 }}>
                     仅预览前 60 段，共 {preview.segments.length} 段
                   </div>
                 )}
@@ -498,7 +478,7 @@ export function TextImportModal({
           )}
         </div>
 
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
+        <div className="modal-footer">
           <button type="button" className="btn-secondary" onClick={onClose}>
             取消
           </button>

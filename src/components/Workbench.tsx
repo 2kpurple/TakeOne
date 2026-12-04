@@ -1379,30 +1379,30 @@ export function Workbench({
                   </span>
                 )}
               </button>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: 4 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 4, marginLeft: 4 }}>
                 {projectSpeakers.slice(0, 5).map((sp) => {
                   const color = SPEAKER_COLORS[stableColorIndex(sp) % SPEAKER_COLORS.length];
                   return (
-                    <span
+                    <button
                       key={sp}
-                      title={`@${sp}`}
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4,
-                        fontSize: 12,
-                        color: "var(--text-secondary)",
-                      }}
+                      type="button"
+                      className="cast-strip-preview-btn"
+                      title={`点击管理 @${sp}`}
+                      onClick={() => setCastManagerOpen(true)}
                     >
                       <span className="status-dot" style={{ background: color, width: 7, height: 7 }} />
                       <span>@{sp}</span>
-                    </span>
+                    </button>
                   );
                 })}
                 {projectSpeakers.length > 5 && (
-                  <span style={{ fontSize: 11.5, color: "var(--text-tertiary)" }}>
+                  <button
+                    type="button"
+                    className="cast-strip-preview-btn"
+                    onClick={() => setCastManagerOpen(true)}
+                  >
                     +{projectSpeakers.length - 5}
-                  </span>
+                  </button>
                 )}
               </div>
             </div>
@@ -1861,12 +1861,6 @@ export function Workbench({
                                         ? "无停顿"
                                         : `停顿 ${card.directives.pauseAfterMs}ms`}
                                     </span>
-                                  ) : null}
-                                  {card.directives.speed && Math.abs(card.directives.speed - 1) > 0.01 ? (
-                                    <span className="seg-directive-hint">{card.directives.speed.toFixed(2)}x</span>
-                                  ) : null}
-                                  {card.directives.emotion ? (
-                                    <span className="seg-directive-hint">{card.directives.emotion}</span>
                                   ) : null}
 
                                   {queueItem ? (
@@ -3635,234 +3629,250 @@ export function Workbench({
         >
           <div
             className="modal-card"
-            style={{ width: 720, maxWidth: "94vw", maxHeight: "84vh", display: "flex", flexDirection: "column" }}
+            style={{ width: 760 }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-header">
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <h3 className="modal-header-title">
                 <Users size={15} />
-                <h3 style={{ margin: 0, fontSize: 15 }}>角色阵容管理（{projectSpeakers.length}）</h3>
-              </div>
-              <button className="icon-mini-btn" onClick={() => setCastManagerOpen(false)}>
+                <span>角色阵容管理（{projectSpeakers.length}）</span>
+              </h3>
+              <button className="icon-mini-btn" onClick={() => setCastManagerOpen(false)} aria-label="关闭">
                 <X size={15} />
               </button>
             </div>
 
-            <div style={{ overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
-              {projectSpeakers.map((sp) => {
-                const assignment = snapshot.config.cast[sp] ?? null;
-                const boundVoice = assignment ? voiceById.get(assignment.voiceID) ?? null : null;
-                const isCloned = boundVoice ? "cloned" in boundVoice.source : false;
-                const color = SPEAKER_COLORS[stableColorIndex(sp) % SPEAKER_COLORS.length];
-                const segCount = snapshot.cards.filter((c) => c.speaker === sp).length;
-                const isDefault = sp === snapshot.config.defaultSpeaker;
-                const isRenaming = castManagerRenameTarget === sp;
+            <div className="modal-body">
+              <div className="cast-table">
+                <div className="cast-table-head">
+                  <span>角色</span>
+                  <span>绑定音色</span>
+                  <span>语速</span>
+                  <span>人设 / 风格</span>
+                  <span style={{ textAlign: "right" }}>操作</span>
+                </div>
+                {projectSpeakers.map((sp) => {
+                  const assignment = snapshot.config.cast[sp] ?? null;
+                  const boundVoice = assignment ? voiceById.get(assignment.voiceID) ?? null : null;
+                  const isCloned = boundVoice ? "cloned" in boundVoice.source : false;
+                  const color = SPEAKER_COLORS[stableColorIndex(sp) % SPEAKER_COLORS.length];
+                  const segCount = snapshot.cards.filter((c) => c.speaker === sp).length;
+                  const isDefault = sp === snapshot.config.defaultSpeaker;
+                  const isRenaming = castManagerRenameTarget === sp;
 
-                return (
-                  <div
-                    key={sp}
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "150px 1fr 78px 140px auto",
-                      alignItems: "center",
-                      gap: 8,
-                      padding: "8px 10px",
-                      borderRadius: 9,
-                      border: "1px solid var(--border-subtle)",
-                      background: "var(--bg-subtle)",
-                    }}
-                    data-testid={`cast-row-${sp}`}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                      <span className="status-dot" style={{ background: color, width: 8, height: 8, flexShrink: 0 }} />
-                      {isRenaming ? (
-                        <input
-                          className="field-input"
-                          style={{ padding: "3px 6px", fontSize: 12 }}
-                          value={castManagerRenameDraft}
-                          onChange={(e) => setCastManagerRenameDraft(e.target.value)}
-                          onBlur={() => {
-                            const next = castManagerRenameDraft.trim();
-                            setCastManagerRenameTarget(null);
-                            if (next && next !== sp) {
-                              void onRenameSpeaker(sp, next);
-                            }
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
-                            if (e.key === "Escape") setCastManagerRenameTarget(null);
-                          }}
-                          autoFocus
-                        />
-                      ) : (
-                        <span
-                          style={{ fontWeight: 600, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                          title={`@${sp}（${segCount} 句）`}
-                        >
-                          @{sp}
-                        </span>
-                      )}
-                      {isDefault && (
-                        <span className="pill-badge muted" style={{ fontSize: 10 }}>
-                          默认
-                        </span>
-                      )}
-                    </div>
-
-                    <select
-                      className="field-input"
-                      style={{ fontSize: 12.5, padding: "4px 8px" }}
-                      disabled={isProjectBusy}
-                      value={boundVoice ? boundVoice.id : ""}
-                      onChange={(e) => {
-                        const vid = e.target.value;
-                        if (!vid) return;
-                        void onUpsertCastAssignment({
-                          speaker: sp,
-                          voiceId: vid,
-                          speed: assignment?.speed ?? null,
-                          instruct: assignment?.instruct ?? null,
-                        });
-                      }}
-                      data-testid={`cast-row-voice-${sp}`}
+                  return (
+                    <div
+                      key={sp}
+                      className="cast-table-row"
+                      data-testid={`cast-row-${sp}`}
                     >
-                      {!boundVoice && <option value="">未绑定音色...</option>}
-                      {voices.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.displayName}
-                        </option>
-                      ))}
-                    </select>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <span className="status-dot" style={{ background: color, width: 8, height: 8, flexShrink: 0 }} />
+                        {isRenaming ? (
+                          <input
+                            className="field-input"
+                            style={{ padding: "3px 6px", fontSize: 12 }}
+                            value={castManagerRenameDraft}
+                            onChange={(e) => setCastManagerRenameDraft(e.target.value)}
+                            onBlur={() => {
+                              const next = castManagerRenameDraft.trim();
+                              setCastManagerRenameTarget(null);
+                              if (next && next !== sp) {
+                                void onRenameSpeaker(sp, next);
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
+                              if (e.key === "Escape") setCastManagerRenameTarget(null);
+                            }}
+                            autoFocus
+                          />
+                        ) : (
+                          <span
+                            style={{ fontWeight: 600, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                            title={`@${sp}（${segCount} 句）`}
+                          >
+                            @{sp}
+                          </span>
+                        )}
+                        <span style={{ fontSize: 11, color: "var(--text-tertiary)", flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>
+                          {segCount}句
+                        </span>
+                        {isDefault && (
+                          <span className="pill-badge muted" style={{ fontSize: 10, flexShrink: 0 }}>
+                            默认
+                          </span>
+                        )}
+                      </div>
 
-                    <input
-                      className="field-input"
-                      type="number"
-                      step="0.05"
-                      min="0.5"
-                      max="2.0"
-                      placeholder="语速"
-                      disabled={isProjectBusy || !boundVoice}
-                      style={{ fontSize: 12, padding: "4px 6px" }}
-                      defaultValue={assignment?.speed != null ? String(assignment.speed) : ""}
-                      onBlur={(e) => {
-                        if (!boundVoice) return;
-                        const raw = e.target.value.trim();
-                        const num = raw ? Number(raw) : null;
-                        if (num !== null && (!Number.isFinite(num) || num <= 0)) return;
-                        if (num !== (assignment?.speed ?? null)) {
+                      <select
+                        className="field-input"
+                        style={{ fontSize: 12.5, padding: "5px 8px" }}
+                        disabled={isProjectBusy}
+                        value={boundVoice ? boundVoice.id : ""}
+                        onChange={(e) => {
+                          const vid = e.target.value;
+                          if (!vid) return;
                           void onUpsertCastAssignment({
                             speaker: sp,
-                            voiceId: boundVoice.id,
-                            speed: num,
+                            voiceId: vid,
+                            speed: assignment?.speed ?? null,
                             instruct: assignment?.instruct ?? null,
                           });
-                        }
-                      }}
-                      data-testid={`cast-row-speed-${sp}`}
-                    />
+                        }}
+                        data-testid={`cast-row-voice-${sp}`}
+                      >
+                        {!boundVoice && <option value="">未绑定音色...</option>}
+                        {voices.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.displayName}
+                          </option>
+                        ))}
+                      </select>
 
-                    {isCloned || !boundVoice ? (
-                      <span style={{ fontSize: 11.5, color: "var(--text-tertiary)" }}>
-                        {!boundVoice ? "请先选音色" : "克隆音色"}
-                      </span>
-                    ) : (
                       <input
                         className="field-input"
-                        placeholder="角色人设..."
-                        disabled={isProjectBusy}
-                        style={{ fontSize: 12, padding: "4px 6px" }}
-                        defaultValue={assignment?.instruct ?? ""}
+                        type="number"
+                        step="0.05"
+                        min="0.5"
+                        max="2.0"
+                        placeholder="1.0"
+                        disabled={isProjectBusy || !boundVoice}
+                        style={{ fontSize: 12, padding: "5px 6px", fontVariantNumeric: "tabular-nums" }}
+                        defaultValue={assignment?.speed != null ? String(assignment.speed) : ""}
                         onBlur={(e) => {
-                          const next = e.target.value.trim() || null;
-                          if (next !== (assignment?.instruct ?? null)) {
+                          if (!boundVoice) return;
+                          const raw = e.target.value.trim();
+                          const num = raw ? Number(raw) : null;
+                          if (num !== null && (!Number.isFinite(num) || num <= 0)) return;
+                          if (num !== (assignment?.speed ?? null)) {
                             void onUpsertCastAssignment({
                               speaker: sp,
                               voiceId: boundVoice.id,
-                              speed: assignment?.speed ?? null,
-                              instruct: next,
+                              speed: num,
+                              instruct: assignment?.instruct ?? null,
                             });
                           }
                         }}
-                        data-testid={`cast-row-instruct-${sp}`}
+                        data-testid={`cast-row-speed-${sp}`}
                       />
-                    )}
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                      <button
-                        type="button"
-                        className="icon-mini-btn"
-                        title="重命名角色"
-                        disabled={isProjectBusy}
-                        onClick={() => {
-                          setCastManagerRenameTarget(sp);
-                          setCastManagerRenameDraft(sp);
-                        }}
-                        data-testid={`cast-row-rename-${sp}`}
-                      >
-                        <Edit3 size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-mini-btn"
-                        title={
-                          isDefault
-                            ? "默认角色不可删除"
-                            : segCount > 0
-                            ? `仍有 ${segCount} 句台词使用`
-                            : "删除角色"
-                        }
-                        disabled={isProjectBusy || isDefault || segCount > 0}
-                        onClick={() => void onDeleteSpeaker(sp)}
-                        data-testid={`cast-row-delete-${sp}`}
-                      >
-                        <Trash2 size={12} />
-                      </button>
+                      {isCloned || !boundVoice ? (
+                        <span style={{ fontSize: 12, color: "var(--text-tertiary)" }}>
+                          {!boundVoice ? "请先绑定音色" : "克隆音色不支持"}
+                        </span>
+                      ) : (
+                        <input
+                          className="field-input"
+                          placeholder="如：轻快自然"
+                          disabled={isProjectBusy}
+                          style={{ fontSize: 12, padding: "5px 8px" }}
+                          defaultValue={assignment?.instruct ?? ""}
+                          onBlur={(e) => {
+                            const next = e.target.value.trim() || null;
+                            if (next !== (assignment?.instruct ?? null)) {
+                              void onUpsertCastAssignment({
+                                speaker: sp,
+                                voiceId: boundVoice.id,
+                                speed: assignment?.speed ?? null,
+                                instruct: next,
+                              });
+                            }
+                          }}
+                          data-testid={`cast-row-instruct-${sp}`}
+                        />
+                      )}
+
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 4 }}>
+                        <button
+                          type="button"
+                          className="icon-mini-btn"
+                          title="重命名角色"
+                          disabled={isProjectBusy}
+                          onClick={() => {
+                            setCastManagerRenameTarget(sp);
+                            setCastManagerRenameDraft(sp);
+                          }}
+                          data-testid={`cast-row-rename-${sp}`}
+                        >
+                          <Edit3 size={12.5} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-mini-btn"
+                          title={
+                            isDefault
+                              ? "默认角色不可删除"
+                              : segCount > 0
+                              ? `仍有 ${segCount} 句台词使用`
+                              : "删除角色"
+                          }
+                          disabled={isProjectBusy || isDefault || segCount > 0}
+                          onClick={() => void onDeleteSpeaker(sp)}
+                          data-testid={`cast-row-delete-${sp}`}
+                        >
+                          <Trash2 size={12.5} />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
 
-            <div className="cast-divider" />
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <input
-                className="field-input"
-                placeholder="新角色名（如 解说 / 旁白）"
-                value={newSpeakerName}
-                onChange={(e) => setNewSpeakerName(e.target.value)}
-                data-testid="cast-manager-new-name"
-              />
-              <select
-                className="field-input"
-                style={{ width: 220 }}
-                value={newSpeakerVoiceId}
-                onChange={(e) => setNewSpeakerVoiceId(e.target.value)}
-                data-testid="cast-manager-new-voice"
-              >
-                {voices.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.displayName}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={isProjectBusy || !newSpeakerName.trim() || !newSpeakerVoiceId}
-                onClick={async () => {
-                  const ok = await onUpsertCastAssignment({
-                    speaker: newSpeakerName.trim(),
-                    voiceId: newSpeakerVoiceId,
-                    speed: null,
-                    instruct: null,
-                  });
-                  if (ok) setNewSpeakerName("");
-                }}
-                data-testid="cast-manager-new-submit"
-              >
-                <Plus size={12.5} />
-                <span>添加角色</span>
-              </button>
+            <div className="modal-footer" style={{ justifyContent: "space-between" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flex: 1 }}>
+                <input
+                  className="field-input"
+                  style={{ flex: 1 }}
+                  placeholder="输入新角色名（如 解说 / 旁白）"
+                  value={newSpeakerName}
+                  onChange={(e) => setNewSpeakerName(e.target.value)}
+                  onKeyDown={async (e) => {
+                    if (e.key === "Enter" && newSpeakerName.trim() && newSpeakerVoiceId) {
+                      const ok = await onUpsertCastAssignment({
+                        speaker: newSpeakerName.trim(),
+                        voiceId: newSpeakerVoiceId,
+                        speed: null,
+                        instruct: null,
+                      });
+                      if (ok) setNewSpeakerName("");
+                    }
+                  }}
+                  data-testid="cast-manager-new-name"
+                />
+                <select
+                  className="field-input"
+                  style={{ width: 210 }}
+                  value={newSpeakerVoiceId}
+                  onChange={(e) => setNewSpeakerVoiceId(e.target.value)}
+                  data-testid="cast-manager-new-voice"
+                >
+                  {voices.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.displayName}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={isProjectBusy || !newSpeakerName.trim() || !newSpeakerVoiceId}
+                  onClick={async () => {
+                    const ok = await onUpsertCastAssignment({
+                      speaker: newSpeakerName.trim(),
+                      voiceId: newSpeakerVoiceId,
+                      speed: null,
+                      instruct: null,
+                    });
+                    if (ok) setNewSpeakerName("");
+                  }}
+                  data-testid="cast-manager-new-submit"
+                >
+                  <Plus size={12.5} />
+                  <span>添加角色</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
