@@ -116,6 +116,158 @@ pub struct ScriptSegmentDraft {
     pub directives: SegmentDirectives,
 }
 
+fn default_script_schema_version() -> u32 {
+    1
+}
+
+fn default_next_segment_seq() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptSegmentRecord {
+    pub id: String,
+    #[serde(default)]
+    pub section_title: Option<String>,
+    pub speaker: String,
+    pub spoken_text: String,
+    #[serde(default)]
+    pub directives: SegmentDirectives,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptDocument {
+    #[serde(default = "default_script_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_next_segment_seq")]
+    pub next_segment_seq: u64,
+    #[serde(default)]
+    pub segments: Vec<ScriptSegmentRecord>,
+}
+
+impl Default for ScriptDocument {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            next_segment_seq: 1,
+            segments: Vec::new(),
+        }
+    }
+}
+
+impl ScriptDocument {
+    pub fn allocate_segment_id(&mut self) -> String {
+        let max_existing = self
+            .segments
+            .iter()
+            .filter_map(|s| s.id.strip_prefix("seg-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        let seq = self.next_segment_seq.max(max_existing + 1);
+        self.next_segment_seq = seq + 1;
+        format!("seg-{:03}", seq)
+    }
+    pub fn to_parsed_script(
+        &self,
+        default_speaker: &str,
+        pronunciation: &EffectivePronunciationConfig,
+    ) -> ParsedScript {
+        let fallback = {
+            let trimmed = default_speaker.trim();
+            if trimmed.is_empty() {
+                DEFAULT_SPEAKER_NAME
+            } else {
+                trimmed
+            }
+        };
+        let mut segments = Vec::with_capacity(self.segments.len());
+        for (index, record) in self.segments.iter().enumerate() {
+            let speaker = {
+                let trimmed = record.speaker.trim();
+                if trimmed.is_empty() {
+                    fallback.to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            let spoken_text = record.spoken_text.trim().to_string();
+            let analysis = PronunciationNormalizer::analyze_effective(&spoken_text, pronunciation);
+            let fingerprint = ScriptParser::compute_fingerprint(
+                &speaker,
+                &analysis.spoken_text,
+                &record.directives,
+            );
+            let draft = ScriptSegmentDraft {
+                section_title: record.section_title.clone(),
+                speaker: speaker.clone(),
+                spoken_text: spoken_text.clone(),
+                directives: record.directives.clone(),
+            };
+            let raw_markdown = ScriptMarkdownRebuilder::rebuild_segment_line(&draft);
+            segments.push(ScriptSegment {
+                id: record.id.clone(),
+                index,
+                section_title: record.section_title.clone(),
+                speaker,
+                raw_markdown,
+                spoken_text,
+                display_text: analysis.display_text,
+                resolved_tts_text: analysis.spoken_text,
+                directives: record.directives.clone(),
+                content_fingerprint: fingerprint,
+            });
+        }
+        ParsedScript {
+            segments,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn to_markdown(&self) -> String {
+        let drafts: Vec<ScriptSegmentDraft> = self
+            .segments
+            .iter()
+            .map(|r| ScriptSegmentDraft {
+                section_title: r.section_title.clone(),
+                speaker: r.speaker.clone(),
+                spoken_text: r.spoken_text.clone(),
+                directives: r.directives.clone(),
+            })
+            .collect();
+        ScriptMarkdownRebuilder::rebuild(&drafts)
+    }
+
+    pub fn from_markdown(
+        markdown: &str,
+        default_speaker: &str,
+        pronunciation: &EffectivePronunciationConfig,
+        existing: Option<&ScriptDocument>,
+    ) -> (Self, Vec<ScriptParseWarning>) {
+        let parsed = ScriptParser::parse_effective(markdown, default_speaker, pronunciation);
+        let mut doc = ScriptDocument {
+            schema_version: 1,
+            next_segment_seq: existing.map(|d| d.next_segment_seq).unwrap_or(1),
+            segments: Vec::with_capacity(parsed.segments.len()),
+        };
+        for (idx, seg) in parsed.segments.into_iter().enumerate() {
+            let id = existing
+                .and_then(|d| d.segments.get(idx))
+                .map(|rec| rec.id.clone())
+                .unwrap_or_else(|| doc.allocate_segment_id());
+            doc.segments.push(ScriptSegmentRecord {
+                id,
+                section_title: seg.section_title,
+                speaker: seg.speaker,
+                spoken_text: seg.spoken_text,
+                directives: seg.directives,
+            });
+        }
+        (doc, parsed.warnings)
+    }
+}
+
 fn bracket_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\[([^\]]+)\]").unwrap())
@@ -359,6 +511,30 @@ enum DirectiveValue {
 pub struct ScriptMarkdownRebuilder;
 
 impl ScriptMarkdownRebuilder {
+    pub fn rebuild_segment_line(draft: &ScriptSegmentDraft) -> String {
+        let speaker = draft.speaker.trim();
+        let speaker_tag = if speaker.is_empty() {
+            DEFAULT_SPEAKER_NAME
+        } else {
+            speaker
+        };
+        let mut line = format!("[@{}] {}", speaker_tag, draft.spoken_text.trim());
+
+        if let Some(pause) = draft.directives.pause_after_ms {
+            line.push_str(&format!(" [停顿 {}ms]", pause));
+        }
+        if let Some(speed) = draft.directives.speed {
+            line.push_str(&format!(" [语速 {:.2}]", speed));
+        }
+        if let Some(ref emotion) = draft.directives.emotion {
+            let trimmed = emotion.trim();
+            if !trimmed.is_empty() {
+                line.push_str(&format!(" [情绪 {}]", trimmed));
+            }
+        }
+        line
+    }
+
     pub fn rebuild(drafts: &[ScriptSegmentDraft]) -> String {
         let mut blocks: Vec<String> = Vec::new();
         let mut last_section: Option<&str> = None;
@@ -371,27 +547,7 @@ impl ScriptMarkdownRebuilder {
                 }
             }
 
-            let speaker = draft.speaker.trim();
-            let speaker_tag = if speaker.is_empty() {
-                DEFAULT_SPEAKER_NAME
-            } else {
-                speaker
-            };
-            let mut line = format!("[@{}] {}", speaker_tag, draft.spoken_text.trim());
-
-            if let Some(pause) = draft.directives.pause_after_ms {
-                line.push_str(&format!(" [停顿 {}ms]", pause));
-            }
-            if let Some(speed) = draft.directives.speed {
-                line.push_str(&format!(" [语速 {:.2}]", speed));
-            }
-            if let Some(ref emotion) = draft.directives.emotion {
-                let trimmed = emotion.trim();
-                if !trimmed.is_empty() {
-                    line.push_str(&format!(" [情绪 {}]", trimmed));
-                }
-            }
-            blocks.push(line);
+            blocks.push(Self::rebuild_segment_line(draft));
         }
 
         if blocks.is_empty() {

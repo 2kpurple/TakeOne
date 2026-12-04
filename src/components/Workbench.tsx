@@ -1002,7 +1002,7 @@ export function Workbench({
             onClick={() => setMode("markdown")}
             data-testid="mode-markdown-btn"
           >
-            script.md
+            剧本原文
           </button>
         </div>
 
@@ -1855,7 +1855,7 @@ export function Workbench({
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                 <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
                   <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--text-secondary)" }}>
-                    {snapshot.projectDirectory}/script.md {rawDraft !== snapshot.rawScript ? "· 未保存" : ""}
+                    {snapshot.projectDirectory}/script.json {rawDraft !== snapshot.rawScript ? "· 未保存" : ""}
                   </span>
                   <span style={{ fontSize: 11, color: "var(--text-tertiary)" }} data-testid="raw-script-syntax-hint">
                     语法提示：[@角色名] 台词 [停顿 400ms] [语速 1.08] [情绪 兴奋]

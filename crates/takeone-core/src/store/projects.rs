@@ -12,10 +12,9 @@ use crate::domain::{
     CoreError, CoreResult, ExportSegmentTimelineInput, MasteringConfig, ProjectConfig,
     ProjectManifest, ProjectPronunciationConfig, PronunciationAnalysis, PronunciationAutoRules,
     PronunciationConfig, PronunciationEntry, PronunciationNormalizer, PronunciationSpan,
-    QualityChecker, ScriptMarkdownRebuilder, ScriptParseWarning, ScriptParser, ScriptSegment,
-    ScriptSegmentDraft, SegmentDirectives, SegmentManifestEntry, SegmentSyncState, StemExportMode,
-    SubtitleExporter, TakeOneSettings, TakeRecord, TakeSource, VoiceProfile, VoiceSource,
-    DEFAULT_SPEAKER_NAME,
+    QualityChecker, ScriptDocument, ScriptParseWarning, ScriptSegment, ScriptSegmentRecord, SegmentDirectives, SegmentManifestEntry, SegmentSyncState,
+    StemExportMode, SubtitleExporter, TakeOneSettings, TakeRecord, TakeSource, VoiceProfile,
+    VoiceSource, DEFAULT_SPEAKER_NAME,
 };
 use crate::engine::{AlignRequest, AudioInferenceClient, TtsRequest, TtsVoiceMode};
 use crate::store::audio::{AudioProcessor, MasterSegmentInput, WavAnalysis};
@@ -292,7 +291,16 @@ impl ProjectStore {
             Some(s) if !s.trim().is_empty() => s,
             _ => DEFAULT_INITIAL_SCRIPT,
         };
-        atomic_write_bytes(&dir.join("script.md"), script.as_bytes())?;
+        let effective_pron = crate::domain::EffectivePronunciationConfig::from(
+            &PronunciationConfig::default(),
+        );
+        let (doc, _) = ScriptDocument::from_markdown(
+            script,
+            &config.default_speaker,
+            &effective_pron,
+            None,
+        );
+        atomic_write_json(&dir.join("script.json"), &doc)?;
 
         let manifest = ProjectManifest {
             schema_version: 1,
@@ -339,16 +347,35 @@ impl ProjectStore {
         atomic_write_json(&project_dir.join("project.json"), config)
     }
 
-    pub fn load_script(&self, project_dir: &Path) -> CoreResult<String> {
-        let path = project_dir.join("script.md");
+    pub fn load_script_doc(&self, project_dir: &Path) -> CoreResult<ScriptDocument> {
+        let path = project_dir.join("script.json");
         if !path.exists() {
-            return Ok(String::new());
+            return Ok(ScriptDocument::default());
         }
-        Ok(fs::read_to_string(&path)?)
+        let raw = fs::read_to_string(&path)?;
+        Ok(serde_json::from_str(&raw)?)
     }
 
-    pub fn save_script(&self, script: &str, project_dir: &Path) -> CoreResult<()> {
-        atomic_write_bytes(&project_dir.join("script.md"), script.as_bytes())
+    pub fn save_script_doc(&self, doc: &ScriptDocument, project_dir: &Path) -> CoreResult<()> {
+        atomic_write_json(&project_dir.join("script.json"), doc)
+    }
+
+    pub fn save_script_markdown(
+        &self,
+        markdown: &str,
+        project_dir: &Path,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<()> {
+        let config = self.load_config(project_dir)?;
+        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
+        let existing = self.load_script_doc(project_dir).ok();
+        let (doc, _) = ScriptDocument::from_markdown(
+            markdown,
+            &config.default_speaker,
+            &effective_pron,
+            existing.as_ref(),
+        );
+        self.save_script_doc(&doc, project_dir)
     }
 
     pub fn load_manifest(&self, project_dir: &Path, project_id: &str) -> CoreResult<ProjectManifest> {
@@ -380,9 +407,9 @@ impl ProjectStore {
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.load_config(project_dir)?;
         let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
-        let raw_script = self.load_script(project_dir)?;
-        let parsed =
-            ScriptParser::parse_effective(&raw_script, &config.default_speaker, &effective_pron);
+        let script_doc = self.load_script_doc(project_dir)?;
+        let raw_script = script_doc.to_markdown();
+        let parsed = script_doc.to_parsed_script(&config.default_speaker, &effective_pron);
         let manifest = self.load_manifest(project_dir, &config.id)?;
         let voices_by_id = self.load_voices_map();
 
@@ -511,9 +538,8 @@ impl ProjectStore {
     ) -> CoreResult<ProjectSummary> {
         let config = self.load_config(dir)?;
         let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
-        let raw_script = self.load_script(dir)?;
-        let parsed =
-            ScriptParser::parse_effective(&raw_script, &config.default_speaker, &effective_pron);
+        let script_doc = self.load_script_doc(dir)?;
+        let parsed = script_doc.to_parsed_script(&config.default_speaker, &effective_pron);
         let manifest = self.load_manifest(dir, &config.id)?;
         let map: BTreeMap<&str, &SegmentManifestEntry> = manifest
             .segments
@@ -596,42 +622,26 @@ impl ProjectOrchestrator {
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.project_store.load_config(project_dir)?;
-        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let resolved_speaker = if speaker.trim().is_empty() {
             config.default_speaker.clone()
         } else {
             validate_speaker_name(&speaker)?
         };
-        let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
+        let mut doc = self.project_store.load_script_doc(project_dir)?;
         let mut found = false;
-        let drafts: Vec<ScriptSegmentDraft> = parsed
-            .segments
-            .into_iter()
-            .map(|seg| {
-                if seg.id == segment_id {
-                    found = true;
-                    ScriptSegmentDraft {
-                        section_title: seg.section_title,
-                        speaker: resolved_speaker.clone(),
-                        spoken_text: spoken_text.clone(),
-                        directives: directives.clone(),
-                    }
-                } else {
-                    ScriptSegmentDraft {
-                        section_title: seg.section_title,
-                        speaker: seg.speaker,
-                        spoken_text: seg.spoken_text,
-                        directives: seg.directives,
-                    }
-                }
-            })
-            .collect();
+        for seg in &mut doc.segments {
+            if seg.id == segment_id {
+                found = true;
+                seg.speaker = resolved_speaker.clone();
+                seg.spoken_text = spoken_text.clone();
+                seg.directives = directives.clone();
+                break;
+            }
+        }
         if !found {
             return Err(CoreError::SegmentNotFound(segment_id.to_string()));
         }
-        let rebuilt = ScriptMarkdownRebuilder::rebuild(&drafts);
-        self.project_store.save_script(&rebuilt, project_dir)?;
+        self.project_store.save_script_doc(&doc, project_dir)?;
         self.project_store.load_snapshot(project_dir, pronunciation)
     }
 
@@ -643,33 +653,22 @@ impl ProjectOrchestrator {
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.project_store.load_config(project_dir)?;
-        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
         let resolved_speaker = if speaker.trim().is_empty() {
             config.default_speaker.clone()
         } else {
             validate_speaker_name(&speaker)?
         };
-        let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
-        let last_section = parsed.segments.last().and_then(|s| s.section_title.clone());
-        let mut drafts: Vec<ScriptSegmentDraft> = parsed
-            .segments
-            .into_iter()
-            .map(|seg| ScriptSegmentDraft {
-                section_title: seg.section_title,
-                speaker: seg.speaker,
-                spoken_text: seg.spoken_text,
-                directives: seg.directives,
-            })
-            .collect();
-        drafts.push(ScriptSegmentDraft {
+        let mut doc = self.project_store.load_script_doc(project_dir)?;
+        let last_section = doc.segments.last().and_then(|s| s.section_title.clone());
+        let id = doc.allocate_segment_id();
+        doc.segments.push(ScriptSegmentRecord {
+            id,
             section_title: last_section,
             speaker: resolved_speaker,
             spoken_text,
             directives: SegmentDirectives::default(),
         });
-        let rebuilt = ScriptMarkdownRebuilder::rebuild(&drafts);
-        self.project_store.save_script(&rebuilt, project_dir)?;
+        self.project_store.save_script_doc(&doc, project_dir)?;
         self.project_store.load_snapshot(project_dir, pronunciation)
     }
 
@@ -679,23 +678,10 @@ impl ProjectOrchestrator {
         segment_id: &str,
         pronunciation: &PronunciationConfig,
     ) -> CoreResult<WorkbenchSnapshot> {
-        let config = self.project_store.load_config(project_dir)?;
-        let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
-        let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
-        let drafts: Vec<ScriptSegmentDraft> = parsed
-            .segments
-            .into_iter()
-            .filter(|seg| seg.id != segment_id)
-            .map(|seg| ScriptSegmentDraft {
-                section_title: seg.section_title,
-                speaker: seg.speaker,
-                spoken_text: seg.spoken_text,
-                directives: seg.directives,
-            })
-            .collect();
-        let rebuilt = ScriptMarkdownRebuilder::rebuild(&drafts);
-        self.project_store.save_script(&rebuilt, project_dir)?;
+        let _config = self.project_store.load_config(project_dir)?;
+        let mut doc = self.project_store.load_script_doc(project_dir)?;
+        doc.segments.retain(|seg| seg.id != segment_id);
+        self.project_store.save_script_doc(&doc, project_dir)?;
         self.project_store.load_snapshot(project_dir, pronunciation)
     }
 
@@ -709,8 +695,8 @@ impl ProjectOrchestrator {
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.project_store.load_config(project_dir)?;
         let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
-        let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
+        let doc = self.project_store.load_script_doc(project_dir)?;
+        let parsed = doc.to_parsed_script(&config.default_speaker, &effective_pron);
         let seg = parsed
             .segments
             .iter()
@@ -744,13 +730,9 @@ impl ProjectOrchestrator {
             )?;
             let config = self.project_store.load_config(project_dir)?;
             let effective_pron = global_pronunciation.resolve_with_project(&config.pronunciation);
-            let raw = self.project_store.load_script(project_dir)?;
-            let parsed =
-                ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
-
+            let mut doc = self.project_store.load_script_doc(project_dir)?;
             let mut found = false;
-            let mut updated_drafts = Vec::with_capacity(parsed.segments.len());
-            for seg in parsed.segments {
+            for seg in &mut doc.segments {
                 if seg.id == segment_id {
                     found = true;
                     let analysis = PronunciationNormalizer::analyze_effective(
@@ -768,26 +750,14 @@ impl ProjectOrchestrator {
                         field: "selection".into(),
                         detail: "选区范围或读法无效".into(),
                     })?;
-                    updated_drafts.push(ScriptSegmentDraft {
-                        section_title: seg.section_title,
-                        speaker: seg.speaker,
-                        spoken_text: updated_text,
-                        directives: seg.directives,
-                    });
-                } else {
-                    updated_drafts.push(ScriptSegmentDraft {
-                        section_title: seg.section_title,
-                        speaker: seg.speaker,
-                        spoken_text: seg.spoken_text,
-                        directives: seg.directives,
-                    });
+                    seg.spoken_text = updated_text;
+                    break;
                 }
             }
             if !found {
                 return Err(CoreError::SegmentNotFound(segment_id.to_string()));
             }
-            let rebuilt = ScriptMarkdownRebuilder::rebuild(&updated_drafts);
-            self.project_store.save_script(&rebuilt, project_dir)?;
+            self.project_store.save_script_doc(&doc, project_dir)?;
         }
         self.project_store
             .load_snapshot(project_dir, global_pronunciation)
@@ -802,8 +772,8 @@ impl ProjectOrchestrator {
     ) -> CoreResult<WorkbenchSnapshot> {
         let config = self.project_store.load_config(project_dir)?;
         let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
-        let raw = self.project_store.load_script(project_dir)?;
-        let parsed = ScriptParser::parse_effective(&raw, &config.default_speaker, &effective_pron);
+        let doc = self.project_store.load_script_doc(project_dir)?;
+        let parsed = doc.to_parsed_script(&config.default_speaker, &effective_pron);
         let seg = parsed
             .segments
             .iter()
@@ -1063,16 +1033,10 @@ impl ProjectOrchestrator {
                 Duration::from_secs(10),
             )?;
             let mut config = self.project_store.load_config(project_dir)?;
-            let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
-            let raw_script = self.project_store.load_script(project_dir)?;
-            let parsed = ScriptParser::parse_effective(
-                &raw_script,
-                &config.default_speaker,
-                &effective_pron,
-            );
+            let mut doc = self.project_store.load_script_doc(project_dir)?;
 
             if config.cast.contains_key(&clean_new)
-                || parsed.segments.iter().any(|s| s.speaker == clean_new)
+                || doc.segments.iter().any(|s| s.speaker == clean_new)
             {
                 return Err(CoreError::Validation {
                     field: "newSpeaker".into(),
@@ -1082,7 +1046,7 @@ impl ProjectOrchestrator {
 
             let exists = config.cast.contains_key(clean_old)
                 || config.default_speaker == clean_old
-                || parsed.segments.iter().any(|s| s.speaker == clean_old);
+                || doc.segments.iter().any(|s| s.speaker == clean_old);
             if !exists {
                 return Err(CoreError::Validation {
                     field: "oldSpeaker".into(),
@@ -1098,27 +1062,14 @@ impl ProjectOrchestrator {
             }
 
             let mut script_changed = false;
-            let drafts: Vec<ScriptSegmentDraft> = parsed
-                .segments
-                .into_iter()
-                .map(|seg| {
-                    let speaker = if seg.speaker == clean_old {
-                        script_changed = true;
-                        clean_new.clone()
-                    } else {
-                        seg.speaker
-                    };
-                    ScriptSegmentDraft {
-                        section_title: seg.section_title,
-                        speaker,
-                        spoken_text: seg.spoken_text,
-                        directives: seg.directives,
-                    }
-                })
-                .collect();
+            for seg in &mut doc.segments {
+                if seg.speaker == clean_old {
+                    seg.speaker = clean_new.clone();
+                    script_changed = true;
+                }
+            }
             if script_changed {
-                let rebuilt = ScriptMarkdownRebuilder::rebuild(&drafts);
-                self.project_store.save_script(&rebuilt, project_dir)?;
+                self.project_store.save_script_doc(&doc, project_dir)?;
             }
 
             config.updated_at = Utc::now();
@@ -1154,14 +1105,8 @@ impl ProjectOrchestrator {
                     detail: "默认角色不可删除".into(),
                 });
             }
-            let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
-            let raw_script = self.project_store.load_script(project_dir)?;
-            let parsed = ScriptParser::parse_effective(
-                &raw_script,
-                &config.default_speaker,
-                &effective_pron,
-            );
-            if parsed.segments.iter().any(|s| s.speaker == clean_speaker) {
+            let doc = self.project_store.load_script_doc(project_dir)?;
+            if doc.segments.iter().any(|s| s.speaker == clean_speaker) {
                 return Err(CoreError::Validation {
                     field: "speaker".into(),
                     detail: format!("角色 @{} 仍在剧本中使用，无法删除", clean_speaker),
@@ -1256,9 +1201,8 @@ impl ProjectOrchestrator {
     ) -> CoreResult<RenderPlan> {
         let config = self.project_store.load_config(project_dir)?;
         let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
-        let raw_script = self.project_store.load_script(project_dir)?;
-        let parsed =
-            ScriptParser::parse_effective(&raw_script, &config.default_speaker, &effective_pron);
+        let script_doc = self.project_store.load_script_doc(project_dir)?;
+        let parsed = script_doc.to_parsed_script(&config.default_speaker, &effective_pron);
         let manifest = self.project_store.load_manifest(project_dir, &config.id)?;
         let voices_by_id: BTreeMap<String, VoiceProfile> = self
             .voice_store
@@ -1689,9 +1633,8 @@ impl ProjectOrchestrator {
         }
 
         let effective_pron = pronunciation.resolve_with_project(&config.pronunciation);
-        let raw_script = self.project_store.load_script(project_dir)?;
-        let parsed =
-            ScriptParser::parse_effective(&raw_script, &config.default_speaker, &effective_pron);
+        let script_doc = self.project_store.load_script_doc(project_dir)?;
+        let parsed = script_doc.to_parsed_script(&config.default_speaker, &effective_pron);
         let manifest = self.project_store.load_manifest(project_dir, &config.id)?;
         let map: BTreeMap<&str, &SegmentManifestEntry> = manifest
             .segments

@@ -58,7 +58,7 @@ impl ProjectWatcherManager {
                 if let Ok(ev) = res {
                     let relevant = ev.paths.iter().any(|p| {
                         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                        name == "script.md" || name == "manifest.json" || name == "project.json"
+                        name == "script.json" || name == "manifest.json" || name == "project.json"
                     });
                     if relevant {
                         let _ = app_clone.emit("project-files-changed", &watched_id);
@@ -261,7 +261,7 @@ async fn save_raw_script(
         .render_queue
         .run_guarded(&canonical_id, MutationScope::ProjectStructural, move || {
             let store = ProjectStore::new(paths);
-            store.save_script(&raw_script, &dir)?;
+            store.save_script_markdown(&raw_script, &dir, &settings.pronunciation)?;
             store.load_snapshot(&dir, &settings.pronunciation)
         })
         .await
