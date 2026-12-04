@@ -12,9 +12,10 @@ use crate::domain::{
     CoreError, CoreResult, ExportSegmentTimelineInput, MasteringConfig, ProjectConfig,
     ProjectManifest, ProjectPronunciationConfig, PronunciationAnalysis, PronunciationAutoRules,
     PronunciationConfig, PronunciationEntry, PronunciationNormalizer, PronunciationSpan,
-    QualityChecker, ScriptDocument, ScriptParseWarning, ScriptSegment, ScriptSegmentRecord, SegmentDirectives, SegmentManifestEntry, SegmentSyncState,
-    StemExportMode, SubtitleExporter, TakeOneSettings, TakeRecord, TakeSource, VoiceProfile,
-    VoiceSource, DEFAULT_SPEAKER_NAME,
+    QualityChecker, ScriptDocument, ScriptParseWarning, ScriptSegment, ScriptSegmentDraft,
+    ScriptSegmentRecord, SegmentDirectives, SegmentManifestEntry, SegmentSyncState,
+    StemExportMode, SubtitleExporter, TakeOneSettings, TakeRecord, TakeSource,
+    TextImportWriteMode, VoiceProfile, VoiceSource, DEFAULT_SPEAKER_NAME,
 };
 use crate::engine::{AlignRequest, AudioInferenceClient, TtsRequest, TtsVoiceMode};
 use crate::store::audio::{AudioProcessor, MasterSegmentInput, WavAnalysis};
@@ -1115,6 +1116,99 @@ impl ProjectOrchestrator {
             config.cast.remove(clean_speaker);
             config.updated_at = Utc::now();
             atomic_write_json(&project_dir.join("project.json"), &config)?;
+        }
+
+        self.project_store.load_snapshot(project_dir, pronunciation)
+    }
+
+    pub fn apply_text_import(
+        &self,
+        project_dir: &Path,
+        segments: Vec<ScriptSegmentDraft>,
+        speaker_mappings: HashMap<String, String>,
+        write_mode: TextImportWriteMode,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        if segments.is_empty() {
+            return Err(CoreError::Validation {
+                field: "segments".into(),
+                detail: "导入段落不能为空".into(),
+            });
+        }
+
+        {
+            let _lock = ExclusiveFileLock::acquire_sync(
+                &project_dir.join(".project.lock"),
+                Duration::from_secs(10),
+            )?;
+            let mut config = self.project_store.load_config(project_dir)?;
+            let mut doc = match write_mode {
+                TextImportWriteMode::Replace => ScriptDocument::default(),
+                TextImportWriteMode::Append => self.project_store.load_script_doc(project_dir)?,
+            };
+
+            let fallback_voice_id = config
+                .cast
+                .get(&config.default_speaker)
+                .map(|c| c.voice_id.clone())
+                .or_else(|| config.cast.values().next().map(|c| c.voice_id.clone()))
+                .or_else(|| {
+                    self.voice_store
+                        .list()
+                        .ok()
+                        .and_then(|vs| vs.into_iter().next().map(|v| v.id))
+                });
+
+            for draft in segments {
+                let raw_speaker = draft.speaker.trim();
+                let mapped_name = speaker_mappings
+                    .get(raw_speaker)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw_speaker);
+                let speaker = if mapped_name.is_empty() {
+                    config.default_speaker.clone()
+                } else {
+                    validate_speaker_name(mapped_name)?
+                };
+                let spoken_text = draft.spoken_text.trim().to_string();
+                if spoken_text.is_empty() {
+                    continue;
+                }
+
+                if !config.cast.contains_key(&speaker) {
+                    if let Some(ref vid) = fallback_voice_id {
+                        config.cast.insert(
+                            speaker.clone(),
+                            CastAssignment {
+                                voice_id: vid.clone(),
+                                speed: None,
+                                instruct: None,
+                            },
+                        );
+                    }
+                }
+
+                let id = doc.allocate_segment_id();
+                doc.segments.push(ScriptSegmentRecord {
+                    id,
+                    section_title: draft.section_title,
+                    speaker,
+                    spoken_text,
+                    directives: draft.directives,
+                });
+            }
+
+            if doc.segments.is_empty() {
+                return Err(CoreError::Validation {
+                    field: "segments".into(),
+                    detail: "导入文本中不包含有效台词".into(),
+                });
+            }
+
+            config.updated_at = Utc::now();
+            atomic_write_json(&project_dir.join("project.json"), &config)?;
+            self.project_store.save_script_doc(&doc, project_dir)?;
         }
 
         self.project_store.load_snapshot(project_dir, pronunciation)
@@ -3000,5 +3094,69 @@ mod tests {
         assert!(after_range.raw_script.contains("这是一个[重|虫]要问题"));
         assert!(after_range.cards[0].resolved_tts_text.contains("这是一个虫要问题"));
         assert_eq!(after_range.cards[0].sync_state, SegmentSyncState::Stale);
+    }
+
+    #[test]
+    fn apply_text_import_replace_append_and_speaker_mapping() {
+        let dir = tempdir().unwrap();
+        let paths = TakeOnePaths::isolated(dir.path());
+        paths.ensure_directories().unwrap();
+        let voice_store = VoiceBankStore::new(paths.clone());
+        let serena = voice_store
+            .add_preset("serena".into(), "Serena".into(), CustomVoiceId::Serena, None)
+            .unwrap();
+        let store = ProjectStore::new(paths.clone());
+        let (_, proj_dir) = store
+            .create_project("导入测试", &serena.id, None, None)
+            .unwrap();
+        let orch = ProjectOrchestrator::new(paths);
+        let pron = PronunciationConfig::default();
+
+        let preview = crate::domain::parse_import_text(
+            "# 第一章\n\n张三：你好。\n李四：很高兴认识你。\n",
+            Some("txt"),
+            "旁白",
+            &["旁白".to_string()],
+            crate::domain::SplitStrategy::Smart,
+        )
+        .unwrap();
+
+        let mut mappings = HashMap::new();
+        mappings.insert("李四".to_string(), "旁白".to_string());
+
+        let replaced = orch
+            .apply_text_import(
+                &proj_dir,
+                preview.segments.clone(),
+                mappings,
+                TextImportWriteMode::Replace,
+                &pron,
+            )
+            .unwrap();
+        assert_eq!(replaced.cards.len(), 2);
+        assert_eq!(replaced.cards[0].id, "seg-001");
+        assert_eq!(replaced.cards[0].speaker, "张三");
+        assert_eq!(replaced.cards[1].speaker, "旁白");
+        assert_eq!(replaced.config.cast["张三"].voice_id, serena.id);
+
+        let appended = orch
+            .apply_text_import(
+                &proj_dir,
+                vec![ScriptSegmentDraft {
+                    section_title: None,
+                    speaker: "王五".to_string(),
+                    spoken_text: "我也来了。".to_string(),
+                    directives: SegmentDirectives::default(),
+                }],
+                HashMap::new(),
+                TextImportWriteMode::Append,
+                &pron,
+            )
+            .unwrap();
+        assert_eq!(appended.cards.len(), 3);
+        assert_eq!(appended.cards[0].id, "seg-001");
+        assert_eq!(appended.cards[2].id, "seg-003");
+        assert_eq!(appended.cards[2].speaker, "王五");
+        assert_eq!(appended.config.cast["王五"].voice_id, serena.id);
     }
 }
