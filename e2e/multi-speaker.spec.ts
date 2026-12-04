@@ -15,36 +15,30 @@ test.describe("Multi-speaker voiceover control", () => {
   }) => {
     await bootApp(page);
 
-    const castStrip = page.getByTestId("cast-strip");
-    await expect(castStrip).toBeVisible();
-    await expect(page.getByTestId("cast-manager-btn")).toContainText("角色阵容");
-    await expect(page.getByTestId("cast-manager-btn")).toContainText("2");
+    await expect(page.getByTestId("cast-strip")).toHaveCount(0);
+    await expect(page.getByTestId("workspace-tab-script")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("workspace-tab-cast")).toContainText("角色");
+    await expect(page.getByTestId("workspace-tab-cast")).toContainText("2");
 
     await expect(page.getByTestId("inspector-voice-select")).toHaveCount(0);
     await expect(page.getByTestId("inspector-speaker-name")).toHaveText("@主持人");
     await expect(page.getByTestId("inspector-emotion-input")).toHaveCount(0);
     await expect(page.getByTestId("inspector-emotion-cloned-note")).toContainText("克隆音色不支持情绪提示词");
 
-    await page.getByTestId("inspector-open-cast-btn").click();
-    const modal = page.getByTestId("cast-manager-modal");
-    await expect(modal).toBeVisible();
+    await page.getByTestId("inspector-speaker-link").click();
+    await expect(page.getByTestId("cast-workspace")).toBeVisible();
     await expect(page.getByTestId("cast-row-主持人")).toBeVisible();
     await expect(page.getByTestId("cast-row-嘉宾")).toBeVisible();
-    await expect(page.getByTestId("cast-drawer-主持人")).toBeVisible();
     await expect(page.getByTestId("cast-row-instruct-主持人")).toHaveCount(0);
+    await expect(page.getByTestId("cast-row-instruct-嘉宾")).toBeVisible();
     await expect(page.getByTestId("cast-row-delete-主持人")).toBeDisabled();
     await expect(page.getByTestId("cast-row-delete-嘉宾")).toBeDisabled();
-
-    await page.getByTestId("cast-row-tune-嘉宾").click();
-    await expect(page.getByTestId("cast-drawer-嘉宾")).toBeVisible();
-    await expect(page.getByTestId("cast-row-instruct-嘉宾")).toBeVisible();
 
     await page.getByTestId("cast-row-voice-嘉宾").selectOption("narrator-warm");
     await expect(page.getByTestId("cast-row-instruct-嘉宾")).toHaveCount(0);
 
     await page.getByTestId("cast-row-voice-嘉宾").selectOption("ryan-narrator");
     await expect(page.getByTestId("cast-row-instruct-嘉宾")).toBeVisible();
-    await expect(page.getByTestId("segment-row-seg-002")).toContainText("已修改");
 
     await page.getByTestId("cast-row-speed-嘉宾").fill("1.12");
     await page.getByTestId("cast-row-speed-嘉宾").blur();
@@ -64,7 +58,9 @@ test.describe("Multi-speaker voiceover control", () => {
     await renameInput.fill("主播");
     await renameInput.press("Enter");
     await expect(page.getByTestId("cast-row-主播")).toBeVisible();
-    await page.keyboard.press("Escape");
+
+    await page.getByTestId("workspace-tab-script").click();
+    await expect(page.getByTestId("segment-row-seg-002")).toContainText("已修改");
 
     await expect(
       page.getByTestId("segment-row-seg-001").getByTestId("card-speaker-chip"),
@@ -97,7 +93,7 @@ test.describe("Multi-speaker voiceover control", () => {
     await page.getByTestId("card-speaker-new-input").fill("解说");
     await page.getByTestId("card-speaker-new-submit").click();
     await expect(seg2Chip).toContainText("@解说");
-    await expect(page.getByTestId("cast-manager-btn")).toContainText("1 未绑定");
+    await expect(page.getByTestId("workspace-tab-cast-unmapped")).toBeVisible();
   });
 
   test("Unmapped speaker blocks only its own card while mapped cards and incremental render succeed", async ({
@@ -112,7 +108,7 @@ test.describe("Multi-speaker voiceover control", () => {
     await page.getByTestId("card-speaker-new-submit").click();
 
     await expect(page.getByTestId("unmapped-banner")).toHaveCount(0);
-    await expect(page.getByTestId("cast-manager-btn")).toContainText("1 未绑定");
+    await expect(page.getByTestId("workspace-tab-cast-unmapped")).toBeVisible();
     await expect(cameoRow).toContainText("未绑定音色");
     await expect(page.getByTestId("seg-render-single-seg-005")).toBeDisabled();
 
@@ -128,9 +124,9 @@ test.describe("Multi-speaker voiceover control", () => {
     await expect(page.getByTestId("seg-play-seg-004")).toBeVisible();
     await expect(cameoRow).toContainText("未绑定音色");
 
-    await page.getByTestId("cast-manager-btn").click();
+    await page.getByTestId("workspace-tab-cast").click();
     await page.getByTestId("cast-row-voice-客串").selectOption("ryan-narrator");
-    await page.keyboard.press("Escape");
+    await page.getByTestId("workspace-tab-script").click();
 
     await expect(cameoRow).not.toContainText("未绑定音色");
     await expect(page.getByTestId("seg-render-single-seg-005")).toBeEnabled();

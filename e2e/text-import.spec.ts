@@ -43,7 +43,8 @@ test.describe("Text import and global AI settings", () => {
     await page.getByTestId("import-confirm-btn").click();
 
     await expect(page.getByTestId("text-import-modal")).toHaveCount(0);
-    await expect(page.getByTestId("cast-strip")).toContainText("@张三");
+    await expect(page.getByTestId("workspace-tab-cast")).toContainText("3");
+    await expect(page.getByTestId("script-scroll")).toContainText("@张三");
     await expect(page.getByTestId("segment-row-seg-001")).toContainText("大家好，欢迎收听。");
     await expect(page.getByTestId("segment-row-seg-002")).toContainText("很高兴来到这里。");
   });
