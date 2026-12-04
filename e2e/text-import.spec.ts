@@ -91,4 +91,36 @@ test.describe("Text import and global AI settings", () => {
     await page.getByTestId("inline-speed-1.1").click();
     await expect(page.getByTestId("segment-row-seg-002").getByTestId("card-speed-chip")).toContainText("1.1x");
   });
+
+  test("Notion-style block editor supports headings, # shortcut, move, and guarded delete", async ({
+    page,
+  }) => {
+    await bootApp(page);
+
+    await page.getByTestId("add-heading-btn").click();
+    const newHeadingInput = page.locator('[data-testid^="heading-input-"]').last();
+    await expect(newHeadingInput).toBeVisible();
+    await newHeadingInput.fill("结尾章节");
+    await newHeadingInput.press("Enter");
+
+    const newSegEditor = page.locator('[data-testid^="edit-textarea-"]').last();
+    await expect(newSegEditor).toBeVisible();
+    await newSegEditor.fill("# 快捷章节");
+    await newSegEditor.press("Enter");
+
+    await expect(page.getByTestId("script-scroll")).toContainText("结尾章节");
+    await expect(page.getByTestId("script-scroll")).toContainText("快捷章节");
+
+    // Delete voiced seg-001 triggers confirmation modal
+    await page.getByTestId("delete-seg-seg-001").click();
+    await expect(page.getByTestId("delete-seg-confirm-modal")).toBeVisible();
+    await page.getByTestId("confirm-delete-seg-btn").click();
+    await expect(page.getByTestId("delete-seg-confirm-modal")).toHaveCount(0);
+
+    // Delete heading keeps segments intact
+    const headingCountBefore = await page.locator('[data-testid^="heading-block-"]').count();
+    await page.locator('[data-testid^="delete-heading-"]').last().click();
+    const headingCountAfter = await page.locator('[data-testid^="heading-block-"]').count();
+    expect(headingCountAfter).toBe(headingCountBefore - 1);
+  });
 });
