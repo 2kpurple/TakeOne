@@ -231,10 +231,30 @@ export interface ProjectSummary {
   updatedAt: string;
 }
 
+export type ScriptBlock =
+  | { kind: "heading"; id: string; title: string }
+  | {
+      kind: "segment";
+      id: string;
+      sectionTitle?: string | null;
+      speaker: string;
+      spokenText: string;
+      directives: SegmentDirectives;
+    };
+
+export type BlockMoveDirection = "up" | "down";
+
+export interface MergeSegmentResult {
+  snapshot: WorkbenchSnapshot;
+  targetSegmentId: string;
+  cursorOffset: number;
+}
+
 export interface WorkbenchSnapshot {
   projectDirectory: string;
   config: ProjectConfig;
   rawScript: string;
+  blocks?: ScriptBlock[];
   cards: SegmentCardDto[];
   parseWarnings: ScriptParseWarning[];
   unmappedSpeakers: string[];

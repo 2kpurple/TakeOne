@@ -1,5 +1,7 @@
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   ArrowUpRight,
   BookOpen,
   Check,
@@ -11,6 +13,7 @@ import {
   Edit3,
   FileUp,
   FolderOpen,
+  Hash,
   ListOrdered,
   Loader2,
   PanelRight,
@@ -35,12 +38,14 @@ import {
   isProjectRendering,
 } from "../state/renderQueueReducer";
 import type {
+  BlockMoveDirection,
   ExportResult,
   MasteringConfig,
   ProjectRenderQueueState,
   PronunciationAutoRules,
   PronunciationSpan,
   QcWarning,
+  ScriptBlock,
   SegmentCardDto,
   SegmentDirectives,
   StemExportMode,
@@ -70,6 +75,19 @@ interface WorkbenchProps {
     speaker: string;
     newSpokenText: string;
   }) => Promise<string | null>;
+  onInsertSegmentAfterBlock: (params: {
+    afterBlockId: string;
+    speaker: string;
+    spokenText: string;
+  }) => Promise<string | null>;
+  onAddHeading: (title: string, afterBlockId?: string | null) => Promise<string | null>;
+  onUpdateHeading: (headingId: string, title: string) => Promise<void>;
+  onDeleteHeading: (headingId: string) => Promise<void>;
+  onMoveBlock: (blockId: string, direction: BlockMoveDirection) => Promise<void>;
+  onMergeSegmentWithPrevious: (
+    segmentId: string,
+  ) => Promise<{ targetSegmentId: string; cursorOffset: number } | null>;
+  onConvertSegmentToHeading: (segmentId: string, title: string) => Promise<string | null>;
   onDeleteSegment: (segmentId: string) => Promise<void>;
   onUpsertCastAssignment: (params: {
     speaker: string;
@@ -268,6 +286,13 @@ export function Workbench({
   onUpdateSegment,
   onAddSegment,
   onInsertOrSplitSegment,
+  onInsertSegmentAfterBlock,
+  onAddHeading,
+  onUpdateHeading,
+  onDeleteHeading,
+  onMoveBlock,
+  onMergeSegmentWithPrevious,
+  onConvertSegmentToHeading,
   onDeleteSegment,
   onUpsertCastAssignment,
   onRenameSpeaker,
@@ -303,6 +328,10 @@ export function Workbench({
   const [inlineEmotionDraft, setInlineEmotionDraft] = useState("");
   const inlineDirectiveRef = useRef<HTMLDivElement | null>(null);
   const skipBlurSaveRef = useRef(false);
+  const [editingHeadingId, setEditingHeadingId] = useState<string | null>(null);
+  const [headingDraft, setHeadingDraft] = useState("");
+  const [deleteConfirmSegId, setDeleteConfirmSegId] = useState<string | null>(null);
+  const pendingCursorRef = useRef<{ segmentId: string; offset: number } | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -573,6 +602,35 @@ export function Workbench({
     [readyCards],
   );
 
+  const cardById = useMemo(() => {
+    const map = new Map<string, SegmentCardDto>();
+    for (const c of snapshot.cards) map.set(c.id, c);
+    return map;
+  }, [snapshot.cards]);
+
+  const orderedBlocks: ScriptBlock[] = useMemo(() => {
+    if (snapshot.blocks && snapshot.blocks.length > 0) {
+      return snapshot.blocks;
+    }
+    const fallback: ScriptBlock[] = [];
+    let lastSection: string | null = null;
+    for (const c of snapshot.cards) {
+      if (c.sectionTitle && c.sectionTitle !== lastSection) {
+        fallback.push({ kind: "heading", id: `sec-fallback-${c.id}`, title: c.sectionTitle });
+        lastSection = c.sectionTitle;
+      }
+      fallback.push({
+        kind: "segment",
+        id: c.id,
+        sectionTitle: c.sectionTitle,
+        speaker: c.speaker,
+        spokenText: c.spokenText,
+        directives: c.directives,
+      });
+    }
+    return fallback;
+  }, [snapshot.blocks, snapshot.cards]);
+
   const filteredCards = useMemo(() => {
     if (filter === "pending") {
       return snapshot.cards.filter((c) => c.syncState.kind !== "upToDate");
@@ -582,20 +640,6 @@ export function Workbench({
     }
     return snapshot.cards;
   }, [snapshot.cards, filter]);
-
-  const groupedChapters = useMemo(() => {
-    const groups: Array<{ title: string; cards: SegmentCardDto[] }> = [];
-    for (const card of filteredCards) {
-      const title = card.sectionTitle || "正文段落";
-      const last = groups[groups.length - 1];
-      if (last && last.title === title) {
-        last.cards.push(card);
-      } else {
-        groups.push({ title, cards: [card] });
-      }
-    }
-    return groups;
-  }, [filteredCards]);
 
   const selectedCard = useMemo(
     () => snapshot.cards.find((c) => c.id === selectedSegId) ?? snapshot.cards[0] ?? null,
@@ -1464,45 +1508,155 @@ export function Workbench({
 
               <div className="script-scroll" data-testid="script-scroll">
                 <div className="script-column">
-                  {groupedChapters.map((group) => {
-                    const readyInChapter = group.cards.filter((c) => selectedTakeOf(c) !== null).length;
-                    return (
-                      <div key={group.title}>
-                        <div className="chapter-heading">
+                  {(filter === "all"
+                    ? orderedBlocks
+                    : filteredCards.map(
+                        (c): ScriptBlock => ({
+                          kind: "segment",
+                          id: c.id,
+                          sectionTitle: c.sectionTitle,
+                          speaker: c.speaker,
+                          spokenText: c.spokenText,
+                          directives: c.directives,
+                        }),
+                      )
+                  ).map((block, blockIdx, allBlocks) => {
+                    if (block.kind === "heading") {
+                      const isEditingHeading = editingHeadingId === block.id;
+                      return (
+                        <div
+                          key={block.id}
+                          className="chapter-heading"
+                          data-testid={`heading-block-${block.id}`}
+                        >
                           <span className="chapter-hash">#</span>
-                          <span className="chapter-title">{group.title}</span>
-                          <span className="chapter-progress">
-                            {readyInChapter} / {group.cards.length}
-                          </span>
-                        </div>
-
-                        {group.cards.map((card) => {
-                          const isSelected = selectedCard?.id === card.id;
-                          const isActivelyPlaying = activePlaySegId === card.id && isPlaying;
-                          const isHighlightedCard = activePlaySegId === card.id && isSelected;
-                          const isElevated = isSelected;
-                          const take = selectedTakeOf(card);
-                          const speakerColor = SPEAKER_COLORS[card.speakerColorIndex % SPEAKER_COLORS.length];
-                          const queueItem = getSegmentQueueItem(projectQueue, card.id);
-                          const isSegLocked = queueItem !== null;
-                          const queueClass = queueItem
-                            ? queueItem.status === "queued"
-                              ? "queue-queued"
-                              : "queue-active"
-                            : "";
-                          const hasCustomPause =
-                            card.directives.pauseAfterMs != null &&
-                            card.directives.pauseAfterMs !== snapshot.config.defaultPauseMs;
-
-                          return (
-                            <div
-                              key={card.id}
-                              ref={(el) => {
-                                rowRefs.current[card.id] = el;
+                          {isEditingHeading ? (
+                            <input
+                              className="field-input"
+                              style={{ flex: 1, fontSize: 15, fontWeight: 600, padding: "4px 8px" }}
+                              value={headingDraft}
+                              onChange={(e) => setHeadingDraft(e.target.value)}
+                              onBlur={() => {
+                                if (skipBlurSaveRef.current) {
+                                  skipBlurSaveRef.current = false;
+                                  return;
+                                }
+                                if (headingDraft.trim() && headingDraft.trim() !== block.title) {
+                                  void onUpdateHeading(block.id, headingDraft.trim());
+                                }
+                                setEditingHeadingId(null);
                               }}
-                              className={`segment-row ${isElevated ? "elevated" : ""} ${
-                                isActivelyPlaying ? "playing-active" : ""
-                              } ${queueClass}`}
+                              onKeyDown={(e) => {
+                                if (e.nativeEvent.isComposing) return;
+                                if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  skipBlurSaveRef.current = true;
+                                  setEditingHeadingId(null);
+                                  return;
+                                }
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  skipBlurSaveRef.current = true;
+                                  const cleanTitle = headingDraft.trim() || block.title;
+                                  const speaker =
+                                    selectedCard?.speaker ?? snapshot.config.defaultSpeaker;
+                                  void (async () => {
+                                    if (cleanTitle !== block.title) {
+                                      await onUpdateHeading(block.id, cleanTitle);
+                                    }
+                                    setEditingHeadingId(null);
+                                    const newId = await onInsertSegmentAfterBlock({
+                                      afterBlockId: block.id,
+                                      speaker,
+                                      spokenText: " ",
+                                    });
+                                    if (newId) {
+                                      setSelectedSegId(newId);
+                                      setEditingSegId(newId);
+                                      setEditDraft("");
+                                    }
+                                  })();
+                                }
+                              }}
+                              autoFocus
+                              data-testid={`heading-input-${block.id}`}
+                            />
+                          ) : (
+                            <span
+                              className="chapter-title"
+                              onClick={() => {
+                                setEditingHeadingId(block.id);
+                                setHeadingDraft(block.title);
+                              }}
+                              data-testid={`heading-title-${block.id}`}
+                            >
+                              {block.title || "未命名章节"}
+                            </span>
+                          )}
+                          <div className="chapter-actions">
+                            <button
+                              type="button"
+                              className="icon-mini-btn"
+                              title="上移章节"
+                              disabled={isProjectBusy || blockIdx === 0}
+                              onClick={() => void onMoveBlock(block.id, "up")}
+                              data-testid={`move-up-${block.id}`}
+                            >
+                              <ArrowUp size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-mini-btn"
+                              title="下移章节"
+                              disabled={isProjectBusy || blockIdx + 1 >= allBlocks.length}
+                              onClick={() => void onMoveBlock(block.id, "down")}
+                              data-testid={`move-down-${block.id}`}
+                            >
+                              <ArrowDown size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-mini-btn"
+                              title="删除章节标题（保留台词）"
+                              disabled={isProjectBusy}
+                              onClick={() => void onDeleteHeading(block.id)}
+                              data-testid={`delete-heading-${block.id}`}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const card = cardById.get(block.id);
+                    if (!card) return null;
+                    const isSelected = selectedCard?.id === card.id;
+                    const isActivelyPlaying = activePlaySegId === card.id && isPlaying;
+                    const isHighlightedCard = activePlaySegId === card.id && isSelected;
+                    const isElevated = isSelected;
+                    const take = selectedTakeOf(card);
+                    const speakerColor = SPEAKER_COLORS[card.speakerColorIndex % SPEAKER_COLORS.length];
+                    const queueItem = getSegmentQueueItem(projectQueue, card.id);
+                    const isSegLocked = queueItem !== null;
+                    const queueClass = queueItem
+                      ? queueItem.status === "queued"
+                        ? "queue-queued"
+                        : "queue-active"
+                      : "";
+                    const hasCustomPause =
+                      card.directives.pauseAfterMs != null &&
+                      card.directives.pauseAfterMs !== snapshot.config.defaultPauseMs;
+
+                    return (
+                      <div
+                        key={card.id}
+                        ref={(el) => {
+                          rowRefs.current[card.id] = el;
+                        }}
+                        className={`segment-row ${isElevated ? "elevated" : ""} ${
+                          isActivelyPlaying ? "playing-active" : ""
+                        } ${queueClass}`}
                               onClick={() => {
                                 setSelectedSegId(card.id);
                                 if (!isPlaying && activePlaySegId !== card.id) {
@@ -1763,28 +1917,91 @@ export function Workbench({
                                     ) : take ? (
                                       <span className="duration-mono">{(take.durationMs / 1000).toFixed(1)}s</span>
                                     ) : null}
-                                    <button
-                                      type="button"
-                                      className="icon-mini-btn seg-edit-btn"
-                                      title="编辑本段台词"
-                                      disabled={isSegLocked}
-                                      style={isSegLocked ? { visibility: "hidden", pointerEvents: "none" } : undefined}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        if (isSegLocked) return;
-                                        setSelectedSegId(card.id);
-                                        setEditingSegId(card.id);
-                                        setEditDraft(card.spokenText);
-                                      }}
-                                      data-testid={`edit-seg-${card.id}`}
-                                    >
-                                      <Edit3 size={12} />
-                                    </button>
+                                    <div className="seg-row-actions">
+                                      {filter === "all" && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            className="icon-mini-btn"
+                                            title="上移段落"
+                                            disabled={isSegLocked || blockIdx === 0}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void onMoveBlock(card.id, "up");
+                                            }}
+                                            data-testid={`move-up-${card.id}`}
+                                          >
+                                            <ArrowUp size={12} />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="icon-mini-btn"
+                                            title="下移段落"
+                                            disabled={
+                                              isSegLocked || blockIdx + 1 >= allBlocks.length
+                                            }
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void onMoveBlock(card.id, "down");
+                                            }}
+                                            data-testid={`move-down-${card.id}`}
+                                          >
+                                            <ArrowDown size={12} />
+                                          </button>
+                                        </>
+                                      )}
+                                      <button
+                                        type="button"
+                                        className="icon-mini-btn"
+                                        title="删除此段落"
+                                        disabled={isSegLocked || isProjectBusy}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          if (card.takes.length > 0) {
+                                            setDeleteConfirmSegId(card.id);
+                                          } else {
+                                            void onDeleteSegment(card.id);
+                                          }
+                                        }}
+                                        data-testid={`delete-seg-${card.id}`}
+                                      >
+                                        <Trash2 size={12} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="icon-mini-btn seg-edit-btn"
+                                        title="编辑本段台词"
+                                        disabled={isSegLocked}
+                                        style={isSegLocked ? { visibility: "hidden", pointerEvents: "none" } : undefined}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          if (isSegLocked) return;
+                                          setSelectedSegId(card.id);
+                                          setEditingSegId(card.id);
+                                          setEditDraft(card.spokenText);
+                                        }}
+                                        data-testid={`edit-seg-${card.id}`}
+                                      >
+                                        <Edit3 size={12} />
+                                      </button>
+                                    </div>
                                   </div>
                                 </div>
 
                                 {editingSegId === card.id ? (
                                   <textarea
+                                    ref={(el) => {
+                                      if (
+                                        el &&
+                                        pendingCursorRef.current?.segmentId === card.id
+                                      ) {
+                                        const offset = pendingCursorRef.current.offset;
+                                        pendingCursorRef.current = null;
+                                        window.requestAnimationFrame(() => {
+                                          el.setSelectionRange(offset, offset);
+                                        });
+                                      }
+                                    }}
                                     className="field-input"
                                     rows={Math.min(5, Math.max(1, Math.ceil(editDraft.length / 36)))}
                                     style={{
@@ -1798,6 +2015,13 @@ export function Workbench({
                                     onBlur={() => {
                                       if (skipBlurSaveRef.current) {
                                         skipBlurSaveRef.current = false;
+                                        return;
+                                      }
+                                      const headingMatch = editDraft.match(/^#\s+(.+)$/);
+                                      if (headingMatch) {
+                                        const title = headingMatch[1].trim();
+                                        void onConvertSegmentToHeading(card.id, title);
+                                        setEditingSegId(null);
                                         return;
                                       }
                                       const trimmed = editDraft.trim();
@@ -1821,6 +2045,32 @@ export function Workbench({
                                       }
                                       if (e.key === "Enter" && !e.shiftKey) {
                                         e.preventDefault();
+                                        const headingMatch = editDraft.match(/^#\s+(.+)$/);
+                                        if (headingMatch) {
+                                          skipBlurSaveRef.current = true;
+                                          const title = headingMatch[1].trim();
+                                          void (async () => {
+                                            const hid = await onConvertSegmentToHeading(
+                                              card.id,
+                                              title,
+                                            );
+                                            if (hid) {
+                                              const newId = await onInsertSegmentAfterBlock({
+                                                afterBlockId: hid,
+                                                speaker: card.speaker,
+                                                spokenText: " ",
+                                              });
+                                              if (newId) {
+                                                setSelectedSegId(newId);
+                                                setEditingSegId(newId);
+                                                setEditDraft("");
+                                                return;
+                                              }
+                                            }
+                                            setEditingSegId(null);
+                                          })();
+                                          return;
+                                        }
                                         const cursor = e.currentTarget.selectionStart ?? editDraft.length;
                                         const before = editDraft.slice(0, cursor).trim();
                                         const after = editDraft.slice(cursor).trim();
@@ -1844,24 +2094,57 @@ export function Workbench({
                                         });
                                         return;
                                       }
+                                      const selStart = e.currentTarget.selectionStart ?? 0;
+                                      const selEnd = e.currentTarget.selectionEnd ?? 0;
                                       if (
                                         e.key === "Backspace" &&
-                                        editDraft.length === 0 &&
-                                        snapshot.cards.length > 1
+                                        selStart === 0 &&
+                                        selEnd === 0
                                       ) {
-                                        e.preventDefault();
-                                        skipBlurSaveRef.current = true;
-                                        const curIdx = snapshot.cards.findIndex((c) => c.id === card.id);
-                                        const prevCard = curIdx > 0 ? snapshot.cards[curIdx - 1] : null;
-                                        void onDeleteSegment(card.id).then(() => {
-                                          if (prevCard) {
-                                            setSelectedSegId(prevCard.id);
-                                            setEditingSegId(prevCard.id);
-                                            setEditDraft(prevCard.spokenText);
-                                          } else {
-                                            setEditingSegId(null);
-                                          }
-                                        });
+                                        if (editDraft.length === 0 && snapshot.cards.length > 1) {
+                                          e.preventDefault();
+                                          skipBlurSaveRef.current = true;
+                                          const curIdx = snapshot.cards.findIndex((c) => c.id === card.id);
+                                          const prevCard = curIdx > 0 ? snapshot.cards[curIdx - 1] : null;
+                                          void onDeleteSegment(card.id).then(() => {
+                                            if (prevCard) {
+                                              setSelectedSegId(prevCard.id);
+                                              setEditingSegId(prevCard.id);
+                                              setEditDraft(prevCard.spokenText);
+                                            } else {
+                                              setEditingSegId(null);
+                                            }
+                                          });
+                                          return;
+                                        }
+                                        const prevBlock = blockIdx > 0 ? allBlocks[blockIdx - 1] : null;
+                                        if (prevBlock && prevBlock.kind === "segment") {
+                                          e.preventDefault();
+                                          skipBlurSaveRef.current = true;
+                                          void (async () => {
+                                            if (editDraft.trim() !== card.spokenText.trim()) {
+                                              await onUpdateSegment({
+                                                segmentId: card.id,
+                                                speaker: card.speaker,
+                                                spokenText: editDraft.trim(),
+                                                directives: card.directives,
+                                              });
+                                            }
+                                            const res = await onMergeSegmentWithPrevious(card.id);
+                                            if (res) {
+                                              pendingCursorRef.current = {
+                                                segmentId: res.targetSegmentId,
+                                                offset: res.cursorOffset,
+                                              };
+                                              setSelectedSegId(res.targetSegmentId);
+                                              setEditingSegId(res.targetSegmentId);
+                                              const prevCard = cardById.get(res.targetSegmentId);
+                                              setEditDraft(
+                                                `${prevCard?.spokenText ?? ""}${editDraft}`,
+                                              );
+                                            }
+                                          })();
+                                        }
                                       }
                                     }}
                                     autoFocus
@@ -1873,12 +2156,9 @@ export function Workbench({
                               </div>
                             </div>
                           );
-                        })}
-                      </div>
-                    );
                   })}
 
-                  <div style={{ padding: "14px 12px 20px" }}>
+                  <div style={{ padding: "14px 12px 20px", display: "flex", gap: 8 }}>
                     <button
                       className="btn-secondary"
                       disabled={isProjectBusy}
@@ -1892,6 +2172,22 @@ export function Workbench({
                     >
                       <Plus size={12.5} />
                       <span>添加新段落</span>
+                    </button>
+                    <button
+                      className="btn-secondary"
+                      disabled={isProjectBusy}
+                      onClick={() => {
+                        void onAddHeading("新章节", null).then((hid) => {
+                          if (hid) {
+                            setEditingHeadingId(hid);
+                            setHeadingDraft("新章节");
+                          }
+                        });
+                      }}
+                      data-testid="add-heading-btn"
+                    >
+                      <Hash size={12.5} />
+                      <span>添加章节</span>
                     </button>
                   </div>
                 </div>
@@ -3264,6 +3560,58 @@ export function Workbench({
               >
                 确定
               </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {deleteConfirmSegId && (() => {
+        const targetCard = cardById.get(deleteConfirmSegId);
+        if (!targetCard) return null;
+        return (
+          <div
+            className="modal-backdrop"
+            onClick={() => setDeleteConfirmSegId(null)}
+            data-testid="delete-seg-confirm-modal"
+          >
+            <div
+              className="modal-card"
+              style={{ width: 400, padding: 18, gap: 12 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="card-title-row">
+                <span style={{ fontSize: 14.5 }}>确认删除此段落？</span>
+                <button className="icon-mini-btn" onClick={() => setDeleteConfirmSegId(null)}>
+                  <X size={14} />
+                </button>
+              </div>
+              <div style={{ fontSize: 13, lineHeight: 1.6, color: "var(--text-secondary)" }}>
+                段落「{targetCard.displayText.slice(0, 24)}
+                {targetCard.displayText.length > 24 ? "…" : ""}」已有{" "}
+                <strong>{targetCard.takes.length}</strong> 条配音音频，删除后该段台词将从剧本移除。
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setDeleteConfirmSegId(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ background: "var(--status-red)" }}
+                  onClick={() => {
+                    const id = deleteConfirmSegId;
+                    setDeleteConfirmSegId(null);
+                    void onDeleteSegment(id);
+                  }}
+                  data-testid="confirm-delete-seg-btn"
+                >
+                  确认删除
+                </button>
+              </div>
             </div>
           </div>
         );

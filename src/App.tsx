@@ -439,6 +439,69 @@ export function App() {
               await refreshProjectsList();
               return res.insertedSegmentId;
             }}
+            onInsertSegmentAfterBlock={async (params) => {
+              const res = await runSafe(() =>
+                backend.insertSegmentAfterBlock({ projectId: snapshot.config.id, ...params }),
+              );
+              if (!res) return null;
+              setSnapshot(res.snapshot);
+              await refreshProjectsList();
+              return res.insertedSegmentId;
+            }}
+            onAddHeading={async (title, afterBlockId) => {
+              const res = await runSafe(() =>
+                backend.addHeading({ projectId: snapshot.config.id, title, afterBlockId }),
+              );
+              if (!res) return null;
+              setSnapshot(res.snapshot);
+              await refreshProjectsList();
+              return res.insertedSegmentId;
+            }}
+            onUpdateHeading={async (headingId, title) => {
+              const snap = await runSafe(() =>
+                backend.updateHeading({ projectId: snapshot.config.id, headingId, title }),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+            }}
+            onDeleteHeading={async (headingId) => {
+              const snap = await runSafe(() =>
+                backend.deleteHeading(snapshot.config.id, headingId),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+            }}
+            onMoveBlock={async (blockId, direction) => {
+              const snap = await runSafe(() =>
+                backend.moveBlock({ projectId: snapshot.config.id, blockId, direction }),
+              );
+              if (snap) {
+                setSnapshot(snap);
+                await refreshProjectsList();
+              }
+            }}
+            onMergeSegmentWithPrevious={async (segmentId) => {
+              const res = await runSafe(() =>
+                backend.mergeSegmentWithPrevious(snapshot.config.id, segmentId),
+              );
+              if (!res) return null;
+              setSnapshot(res.snapshot);
+              await refreshProjectsList();
+              return { targetSegmentId: res.targetSegmentId, cursorOffset: res.cursorOffset };
+            }}
+            onConvertSegmentToHeading={async (segmentId, title) => {
+              const res = await runSafe(() =>
+                backend.convertSegmentToHeading({ projectId: snapshot.config.id, segmentId, title }),
+              );
+              if (!res) return null;
+              setSnapshot(res.snapshot);
+              await refreshProjectsList();
+              return res.insertedSegmentId;
+            }}
             onDeleteSegment={async (segmentId) => {
               const snap = await runSafe(() =>
                 backend.deleteSegment(snapshot.config.id, segmentId),

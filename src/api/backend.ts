@@ -5,6 +5,7 @@ import type {
   AiProviderSettings,
   AlignedWord,
   AudioImportInspection,
+  BlockMoveDirection,
   BootstrapPayload,
   CustomVoiceId,
   EngineStatus,
@@ -13,6 +14,7 @@ import type {
   ImportedSpeakerSummary,
   InsertSegmentResult,
   MasteringConfig,
+  MergeSegmentResult,
   ModelDownloadMirror,
   ModelFamilyParams,
   ModelFamilySpec,
@@ -31,6 +33,7 @@ import type {
   RenderEnqueueMode,
   RenderQueueEvent,
   RenderQueueItem,
+  ScriptBlock,
   ScriptParseWarning,
   ScriptSegmentDraft,
   SegmentCardDto,
@@ -79,7 +82,35 @@ export interface TakeOneBackend {
     speaker: string;
     newSpokenText: string;
   }): Promise<InsertSegmentResult>;
+  insertSegmentAfterBlock(params: {
+    projectId: string;
+    afterBlockId: string;
+    speaker: string;
+    spokenText: string;
+  }): Promise<InsertSegmentResult>;
   deleteSegment(projectId: string, segmentId: string): Promise<WorkbenchSnapshot>;
+  addHeading(params: {
+    projectId: string;
+    title: string;
+    afterBlockId?: string | null;
+  }): Promise<InsertSegmentResult>;
+  updateHeading(params: {
+    projectId: string;
+    headingId: string;
+    title: string;
+  }): Promise<WorkbenchSnapshot>;
+  deleteHeading(projectId: string, headingId: string): Promise<WorkbenchSnapshot>;
+  moveBlock(params: {
+    projectId: string;
+    blockId: string;
+    direction: BlockMoveDirection;
+  }): Promise<WorkbenchSnapshot>;
+  mergeSegmentWithPrevious(projectId: string, segmentId: string): Promise<MergeSegmentResult>;
+  convertSegmentToHeading(params: {
+    projectId: string;
+    segmentId: string;
+    title: string;
+  }): Promise<InsertSegmentResult>;
   upsertCastAssignment(params: {
     projectId: string;
     speaker: string;
@@ -264,8 +295,34 @@ class TauriBackend implements TakeOneBackend {
   }) {
     return invoke<InsertSegmentResult>("insert_or_split_segment", params);
   }
+  insertSegmentAfterBlock(params: {
+    projectId: string;
+    afterBlockId: string;
+    speaker: string;
+    spokenText: string;
+  }) {
+    return invoke<InsertSegmentResult>("insert_segment_after_block", params);
+  }
   deleteSegment(projectId: string, segmentId: string) {
     return invoke<WorkbenchSnapshot>("delete_segment", { projectId, segmentId });
+  }
+  addHeading(params: { projectId: string; title: string; afterBlockId?: string | null }) {
+    return invoke<InsertSegmentResult>("add_heading", params);
+  }
+  updateHeading(params: { projectId: string; headingId: string; title: string }) {
+    return invoke<WorkbenchSnapshot>("update_heading", params);
+  }
+  deleteHeading(projectId: string, headingId: string) {
+    return invoke<WorkbenchSnapshot>("delete_heading", { projectId, headingId });
+  }
+  moveBlock(params: { projectId: string; blockId: string; direction: BlockMoveDirection }) {
+    return invoke<WorkbenchSnapshot>("move_block", params);
+  }
+  mergeSegmentWithPrevious(projectId: string, segmentId: string) {
+    return invoke<MergeSegmentResult>("merge_segment_with_previous", { projectId, segmentId });
+  }
+  convertSegmentToHeading(params: { projectId: string; segmentId: string; title: string }) {
+    return invoke<InsertSegmentResult>("convert_segment_to_heading", params);
   }
   upsertCastAssignment(params: {
     projectId: string;
@@ -1633,10 +1690,33 @@ class BrowserFixtureBackend implements TakeOneBackend {
       };
     });
 
+    const blocks: ScriptBlock[] = [];
+    let secSeq = 1;
+    let segIdx = 0;
+    for (const rawBlock of proj.rawScript.replace(/\r\n/g, "\n").split(/\n\s*\n/)) {
+      const trimmed = rawBlock.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith("#")) {
+        const title = trimmed.replace(/^#+/, "").trim();
+        blocks.push({ kind: "heading", id: `sec-${String(secSeq++).padStart(3, "0")}`, title });
+      } else if (segIdx < parsed.segments.length) {
+        const s = parsed.segments[segIdx++];
+        blocks.push({
+          kind: "segment",
+          id: s.id,
+          sectionTitle: null,
+          speaker: s.speaker,
+          spokenText: s.spokenText,
+          directives: s.directives,
+        });
+      }
+    }
+
     return structuredClone({
       projectDirectory: proj.projectDirectory,
       config: proj.config,
       rawScript: proj.rawScript,
+      blocks,
       cards,
       parseWarnings: parsed.warnings,
       unmappedSpeakers,
@@ -2003,6 +2083,170 @@ class BrowserFixtureBackend implements TakeOneBackend {
     const snapshot = this.buildSnapshot(proj);
     const insertedSegmentId = snapshot.cards[idx + 1]?.id ?? "";
     return { snapshot, insertedSegmentId };
+  }
+
+  private serializeMockBlocks(blocks: ScriptBlock[]): string {
+    const out: string[] = [];
+    for (const b of blocks) {
+      if (b.kind === "heading") {
+        out.push(`# ${b.title.trim() || "新章节"}`);
+      } else {
+        let line = `[@${b.speaker}] ${b.spokenText}`;
+        if (b.directives.pauseAfterMs != null) line += ` [停顿 ${b.directives.pauseAfterMs}ms]`;
+        if (b.directives.speed != null) line += ` [语速 ${b.directives.speed.toFixed(2)}]`;
+        if (b.directives.emotion) line += ` [情绪 ${b.directives.emotion}]`;
+        out.push(line);
+      }
+    }
+    return out.length > 0 ? `${out.join("\n\n")}\n` : "";
+  }
+
+  async insertSegmentAfterBlock(params: {
+    projectId: string;
+    afterBlockId: string;
+    speaker: string;
+    spokenText: string;
+  }): Promise<InsertSegmentResult> {
+    this.assertProjectStructuralMutable(params.projectId);
+    const proj = this.projects[params.projectId];
+    const snapBefore = this.buildSnapshot(proj);
+    const blocks = [...(snapBefore.blocks ?? [])];
+    const idx = blocks.findIndex((b) => b.id === params.afterBlockId);
+    if (idx < 0) throw new Error(`Block not found: ${params.afterBlockId}`);
+    const resolvedSpeaker = params.speaker.trim()
+      ? validateSpeakerName(params.speaker)
+      : proj.config.defaultSpeaker;
+    const insertedSegIdx = blocks.slice(0, idx + 1).filter((b) => b.kind === "segment").length;
+    blocks.splice(idx + 1, 0, {
+      kind: "segment",
+      id: "seg-new",
+      speaker: resolvedSpeaker,
+      spokenText: params.spokenText,
+      directives: {},
+    });
+    proj.rawScript = this.serializeMockBlocks(blocks);
+    proj.config.updatedAt = new Date().toISOString();
+    const snapshot = this.buildSnapshot(proj);
+    return { snapshot, insertedSegmentId: snapshot.cards[insertedSegIdx]?.id ?? "" };
+  }
+
+  async addHeading(params: {
+    projectId: string;
+    title: string;
+    afterBlockId?: string | null;
+  }): Promise<InsertSegmentResult> {
+    this.assertProjectStructuralMutable(params.projectId);
+    const proj = this.projects[params.projectId];
+    const snapBefore = this.buildSnapshot(proj);
+    const blocks = [...(snapBefore.blocks ?? [])];
+    const newHeading: ScriptBlock = {
+      kind: "heading",
+      id: "sec-new",
+      title: params.title.trim() || "新章节",
+    };
+    let targetIdx = blocks.length;
+    if (params.afterBlockId) {
+      const idx = blocks.findIndex((b) => b.id === params.afterBlockId);
+      if (idx >= 0) targetIdx = idx + 1;
+    }
+    blocks.splice(targetIdx, 0, newHeading);
+    proj.rawScript = this.serializeMockBlocks(blocks);
+    proj.config.updatedAt = new Date().toISOString();
+    const snapshot = this.buildSnapshot(proj);
+    return { snapshot, insertedSegmentId: snapshot.blocks?.[targetIdx]?.id ?? "" };
+  }
+
+  async updateHeading(params: {
+    projectId: string;
+    headingId: string;
+    title: string;
+  }): Promise<WorkbenchSnapshot> {
+    this.assertProjectStructuralMutable(params.projectId);
+    const proj = this.projects[params.projectId];
+    const snapBefore = this.buildSnapshot(proj);
+    const blocks = (snapBefore.blocks ?? []).map((b) =>
+      b.kind === "heading" && b.id === params.headingId
+        ? { ...b, title: params.title.trim() || "未命名章节" }
+        : b,
+    );
+    proj.rawScript = this.serializeMockBlocks(blocks);
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
+  }
+
+  async deleteHeading(projectId: string, headingId: string): Promise<WorkbenchSnapshot> {
+    this.assertProjectStructuralMutable(projectId);
+    const proj = this.projects[projectId];
+    const snapBefore = this.buildSnapshot(proj);
+    const blocks = (snapBefore.blocks ?? []).filter(
+      (b) => !(b.kind === "heading" && b.id === headingId),
+    );
+    proj.rawScript = this.serializeMockBlocks(blocks);
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
+  }
+
+  async moveBlock(params: {
+    projectId: string;
+    blockId: string;
+    direction: BlockMoveDirection;
+  }): Promise<WorkbenchSnapshot> {
+    this.assertProjectStructuralMutable(params.projectId);
+    const proj = this.projects[params.projectId];
+    const snapBefore = this.buildSnapshot(proj);
+    const blocks = [...(snapBefore.blocks ?? [])];
+    const idx = blocks.findIndex((b) => b.id === params.blockId);
+    if (idx < 0) throw new Error(`Block not found: ${params.blockId}`);
+    if (params.direction === "up" && idx > 0) {
+      [blocks[idx], blocks[idx - 1]] = [blocks[idx - 1], blocks[idx]];
+    } else if (params.direction === "down" && idx + 1 < blocks.length) {
+      [blocks[idx], blocks[idx + 1]] = [blocks[idx + 1], blocks[idx]];
+    }
+    proj.rawScript = this.serializeMockBlocks(blocks);
+    proj.config.updatedAt = new Date().toISOString();
+    return this.buildSnapshot(proj);
+  }
+
+  async mergeSegmentWithPrevious(
+    projectId: string,
+    segmentId: string,
+  ): Promise<MergeSegmentResult> {
+    this.assertProjectStructuralMutable(projectId);
+    const proj = this.projects[projectId];
+    const snapBefore = this.buildSnapshot(proj);
+    const blocks = [...(snapBefore.blocks ?? [])];
+    const idx = blocks.findIndex((b) => b.kind === "segment" && b.id === segmentId);
+    if (idx <= 0) throw new Error("无法向上合并");
+    const cur = blocks[idx];
+    const prev = blocks[idx - 1];
+    if (cur.kind !== "segment" || prev.kind !== "segment") {
+      throw new Error("上一块为章节标题，无法合并");
+    }
+    const cursorOffset = prev.spokenText.length;
+    blocks[idx - 1] = { ...prev, spokenText: `${prev.spokenText}${cur.spokenText}` };
+    blocks.splice(idx, 1);
+    proj.rawScript = this.serializeMockBlocks(blocks);
+    proj.config.updatedAt = new Date().toISOString();
+    const snapshot = this.buildSnapshot(proj);
+    return { snapshot, targetSegmentId: prev.id, cursorOffset };
+  }
+
+  async convertSegmentToHeading(params: {
+    projectId: string;
+    segmentId: string;
+    title: string;
+  }): Promise<InsertSegmentResult> {
+    this.assertProjectStructuralMutable(params.projectId);
+    const proj = this.projects[params.projectId];
+    const snapBefore = this.buildSnapshot(proj);
+    const blocks = [...(snapBefore.blocks ?? [])];
+    const idx = blocks.findIndex((b) => b.kind === "segment" && b.id === params.segmentId);
+    if (idx < 0) throw new Error(`Segment not found: ${params.segmentId}`);
+    blocks[idx] = { kind: "heading", id: "sec-new", title: params.title.trim() || "新章节" };
+    proj.rawScript = this.serializeMockBlocks(blocks);
+    proj.config.updatedAt = new Date().toISOString();
+    const snapshot = this.buildSnapshot(proj);
+    return { snapshot, insertedSegmentId: snapshot.blocks?.[idx]?.id ?? "" };
   }
 
   async deleteSegment(projectId: string, segmentId: string) {
