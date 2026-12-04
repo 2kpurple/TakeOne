@@ -68,4 +68,27 @@ test.describe("Text import and global AI settings", () => {
     await expect(page.getByTestId("segment-row-seg-001")).toContainText("第一条字幕。");
     await expect(page.getByTestId("segment-row-seg-002")).toContainText("第二条字幕。");
   });
+
+  test("Inline structured script editor supports Enter split and inline speed chip", async ({
+    page,
+  }) => {
+    await bootApp(page);
+
+    const row1 = page.getByTestId("segment-row-seg-001");
+    await row1.locator(".segment-text").click();
+    const editor = page.getByTestId("edit-textarea-seg-001");
+    await expect(editor).toBeVisible();
+    await editor.fill("前半句内容，后半句内容。");
+    await editor.evaluate((el: HTMLTextAreaElement) => {
+      el.setSelectionRange(6, 6);
+    });
+    await editor.press("Enter");
+
+    await expect(page.getByTestId("segment-row-seg-001")).toContainText("前半句内容，");
+    await expect(page.getByTestId("segment-row-seg-002")).toContainText("后半句内容。");
+
+    await page.getByTestId("segment-row-seg-002").getByTestId("card-speed-chip").click();
+    await page.getByTestId("inline-speed-1.1").click();
+    await expect(page.getByTestId("segment-row-seg-002").getByTestId("card-speed-chip")).toContainText("1.1x");
+  });
 });

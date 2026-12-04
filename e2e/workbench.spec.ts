@@ -413,17 +413,18 @@ test.describe("TakeOne Tauri v2 Workbench E2E", () => {
     });
     await bootApp(page, 1440, 900);
 
-    await page.getByTestId("mode-markdown-btn").click();
-    const textarea = page.getByTestId("raw-script-textarea");
-    const existing = await textarea.inputValue();
-    await textarea.fill(
-      `${existing}\n` +
+    await page.getByTestId("topbar-import-text-btn").click();
+    await page
+      .getByTestId("import-raw-textarea")
+      .fill(
         `[@主持人] 第五句克隆音色队列测试。\n\n` +
-        `[@嘉宾] 第六句预设音色归桶验证。\n\n` +
-        `[@主持人] 第七句克隆音色取消验证。\n`,
-    );
-    await page.getByTestId("save-raw-script-btn").click();
-    await page.getByTestId("mode-script-btn").click();
+          `[@嘉宾] 第六句预设音色归桶验证。\n\n` +
+          `[@主持人] 第七句克隆音色取消验证。\n`,
+      );
+    await page.getByTestId("import-preview-btn").click();
+    await page.getByTestId("import-mode-append").click();
+    await page.getByTestId("import-confirm-btn").click();
+    await expect(page.getByTestId("text-import-modal")).toHaveCount(0);
 
     const seg4 = page.getByTestId("segment-row-seg-004");
     const seg5 = page.getByTestId("segment-row-seg-005");

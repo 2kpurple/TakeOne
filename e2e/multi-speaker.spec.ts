@@ -136,15 +136,12 @@ test.describe("Multi-speaker voiceover control", () => {
   }) => {
     await bootApp(page);
 
-    await page.getByTestId("mode-markdown-btn").click();
-    await expect(page.getByTestId("raw-script-syntax-hint")).toContainText("[@角色名]");
+    await page.getByTestId("add-segment-btn").click();
+    const cameoRow = page.getByTestId("segment-row-seg-005");
+    await cameoRow.getByTestId("card-speaker-chip").click();
+    await page.getByTestId("card-speaker-new-input").fill("客串");
+    await page.getByTestId("card-speaker-new-submit").click();
 
-    const textarea = page.getByTestId("raw-script-textarea");
-    const current = await textarea.inputValue();
-    await textarea.fill(`${current}\n[@客串] 这是一句未绑定角色台词。\n`);
-    await page.getByTestId("save-raw-script-btn").click();
-
-    await page.getByTestId("mode-script-btn").click();
     await expect(page.getByTestId("unmapped-banner")).toHaveCount(0);
 
     const guestCameoPill = page
@@ -154,7 +151,6 @@ test.describe("Multi-speaker voiceover control", () => {
     await expect(guestCameoPill).toHaveAttribute("data-unmapped", "true");
     await expect(guestCameoPill).toContainText("未绑定");
 
-    const cameoRow = page.getByTestId("segment-row-seg-005");
     await expect(cameoRow).toContainText("未绑定音色");
     await expect(page.getByTestId("seg-render-single-seg-005")).toBeDisabled();
 
