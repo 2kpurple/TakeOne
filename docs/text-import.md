@@ -7,7 +7,7 @@
 1. **内部真源升级为 `script.json`（保留项目目录，不采用压缩包工作区）。**
    - 每个项目目录保留 `project.json`、`script.json`、`manifest.json` 与 `takes/`，保证大音频零拷贝读取、文件锁并发安全与增量合成指纹。
    - `script.json` 存储结构化段落数组（`id`、`sectionTitle`、`speaker`、`spokenText`、`directives` 等），彻底告别 `[@角色]`、`[停顿]`、`**加粗**`、`[链接](url)` 之间的语法歧义，并为后续多轨道、对齐锚点、自定义字段保留扩展空间。
-   - 若打开旧项目时仅存在 `script.md` 且无 `script.json`，读取层通过现有 `ScriptParser` 自动一次性迁移为 `script.json`。
+   - 项目未发布，直接以 `script.json` 替换旧版 `script.md` 真源，不保留旧项目的自动迁移兼容层。
 2. **普通手动编辑收口到卡片工作台，纯文本/Markdown 退居导入导出边界。**
    - 普通用户日常新增、删改、排序、切换说话人与右键改读音全部在工作台卡片 UI 完成，无需手写任何标记语法。
    - `.txt`、`.md`、`.srt`、`.vtt`、`.ass` 统一作为外部导入格式，由 `crates/takeone-core` 解析清洗后写入 `script.json`。
@@ -105,7 +105,7 @@
 
 ## 五、实施顺序与验证计划
 
-1. **`script.json` 真源迁移与兼容（`crates/takeone-core` + `src-tauri` + `src/`）**：在 `ProjectStore` 与 `ProjectOrchestrator` 中将读写真源切换为 `script.json`（保留旧 `script.md` 自动迁移），更新文件监听列表（`script.json`、`project.json`、`manifest.json`）与工作台导出文本能力，通过 `cargo test --offline --target-dir ./tmp/cargo-target -p takeone-core`。
+1. **`script.json` 真源替换（`crates/takeone-core` + `src-tauri` + `src/`）**：在 `ProjectStore` 与 `ProjectOrchestrator` 中将读写真源直接替换为 `script.json`（不保留旧 `script.md` 兼容层），更新文件监听列表（`script.json`、`project.json`、`manifest.json`），通过 `cargo test --offline --target-dir ./tmp/cargo-target -p takeone-core`。
 2. **文本与字幕确定性导入器（`crates/takeone-core`）**：实现 `.txt` / `.md` / `.srt` / `.vtt` / `.ass` 解析、Markdown 清洗、防误判阈值、角色名清洗与三种分段策略，覆盖单元测试。
 3. **全局 AI 模块与 Tauri 接口（`crates/takeone-core` + `src-tauri`）**：实现 `ai/mod.rs` 全局客户端、`TakeOneSettings.ai`、长文分批 AI 解析与 Tauri Commands，通过 `cargo check --offline --target-dir ./tmp/cargo-target`。
 4. **前端界面与 E2E（`src/` + `e2e/`）**：在 `SettingsModal.tsx` 增加全局「AI 服务」配置；新建文本导入弹窗并接入新建项目与工作台工具栏，支持文件拖放、分段切换、AI 解析、Prompt 复制、角色映射与预览确认。通过 `./node_modules/.bin/tsc --noEmit`、`./node_modules/.bin/vite build --config vite.config.mjs --configLoader native --outDir ./tmp/dist` 与 Playwright E2E 验证。
