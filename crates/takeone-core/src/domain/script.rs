@@ -128,7 +128,7 @@ fn default_next_segment_seq() -> u64 {
 #[serde(rename_all = "camelCase")]
 pub struct ScriptSegmentRecord {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_title: Option<String>,
     pub speaker: String,
     pub spoken_text: String,
@@ -137,38 +137,93 @@ pub struct ScriptSegmentRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ScriptBlock {
+    Heading { id: String, title: String },
+    Segment(ScriptSegmentRecord),
+}
+
+impl ScriptBlock {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Heading { id, .. } => id,
+            Self::Segment(rec) => &rec.id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScriptDocument {
     #[serde(default = "default_script_schema_version")]
     pub schema_version: u32,
     #[serde(default = "default_next_segment_seq")]
+    pub next_heading_seq: u64,
+    #[serde(default = "default_next_segment_seq")]
     pub next_segment_seq: u64,
     #[serde(default)]
-    pub segments: Vec<ScriptSegmentRecord>,
+    pub blocks: Vec<ScriptBlock>,
 }
 
 impl Default for ScriptDocument {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            next_heading_seq: 1,
             next_segment_seq: 1,
-            segments: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 }
 
 impl ScriptDocument {
+    pub fn allocate_heading_id(&mut self) -> String {
+        let max_existing = self
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ScriptBlock::Heading { id, .. } => id.strip_prefix("sec-")?.parse::<u64>().ok(),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let seq = self.next_heading_seq.max(max_existing + 1);
+        self.next_heading_seq = seq + 1;
+        format!("sec-{:03}", seq)
+    }
+
     pub fn allocate_segment_id(&mut self) -> String {
         let max_existing = self
-            .segments
+            .blocks
             .iter()
-            .filter_map(|s| s.id.strip_prefix("seg-")?.parse::<u64>().ok())
+            .filter_map(|b| match b {
+                ScriptBlock::Segment(s) => s.id.strip_prefix("seg-")?.parse::<u64>().ok(),
+                _ => None,
+            })
             .max()
             .unwrap_or(0);
         let seq = self.next_segment_seq.max(max_existing + 1);
         self.next_segment_seq = seq + 1;
         format!("seg-{:03}", seq)
     }
+
+    pub fn segment_records(&self) -> Vec<&ScriptSegmentRecord> {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b {
+                ScriptBlock::Segment(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn find_segment_mut(&mut self, segment_id: &str) -> Option<&mut ScriptSegmentRecord> {
+        self.blocks.iter_mut().find_map(|b| match b {
+            ScriptBlock::Segment(s) if s.id == segment_id => Some(s),
+            _ => None,
+        })
+    }
+
     pub fn to_parsed_script(
         &self,
         default_speaker: &str,
@@ -182,42 +237,59 @@ impl ScriptDocument {
                 trimmed
             }
         };
-        let mut segments = Vec::with_capacity(self.segments.len());
-        for (index, record) in self.segments.iter().enumerate() {
-            let speaker = {
-                let trimmed = record.speaker.trim();
-                if trimmed.is_empty() {
-                    fallback.to_string()
-                } else {
-                    trimmed.to_string()
+        let mut segments = Vec::new();
+        let mut current_section: Option<String> = None;
+
+        for block in &self.blocks {
+            match block {
+                ScriptBlock::Heading { title, .. } => {
+                    let t = title.trim();
+                    current_section = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
                 }
-            };
-            let spoken_text = record.spoken_text.trim().to_string();
-            let analysis = PronunciationNormalizer::analyze_effective(&spoken_text, pronunciation);
-            let fingerprint = ScriptParser::compute_fingerprint(
-                &speaker,
-                &analysis.spoken_text,
-                &record.directives,
-            );
-            let draft = ScriptSegmentDraft {
-                section_title: record.section_title.clone(),
-                speaker: speaker.clone(),
-                spoken_text: spoken_text.clone(),
-                directives: record.directives.clone(),
-            };
-            let raw_markdown = ScriptMarkdownRebuilder::rebuild_segment_line(&draft);
-            segments.push(ScriptSegment {
-                id: record.id.clone(),
-                index,
-                section_title: record.section_title.clone(),
-                speaker,
-                raw_markdown,
-                spoken_text,
-                display_text: analysis.display_text,
-                resolved_tts_text: analysis.spoken_text,
-                directives: record.directives.clone(),
-                content_fingerprint: fingerprint,
-            });
+                ScriptBlock::Segment(record) => {
+                    let index = segments.len();
+                    let speaker = {
+                        let trimmed = record.speaker.trim();
+                        if trimmed.is_empty() {
+                            fallback.to_string()
+                        } else {
+                            trimmed.to_string()
+                        }
+                    };
+                    let spoken_text = record.spoken_text.trim().to_string();
+                    let analysis =
+                        PronunciationNormalizer::analyze_effective(&spoken_text, pronunciation);
+                    let fingerprint = ScriptParser::compute_fingerprint(
+                        &speaker,
+                        &analysis.spoken_text,
+                        &record.directives,
+                    );
+                    let section_title = current_section.clone().or_else(|| record.section_title.clone());
+                    let draft = ScriptSegmentDraft {
+                        section_title: section_title.clone(),
+                        speaker: speaker.clone(),
+                        spoken_text: spoken_text.clone(),
+                        directives: record.directives.clone(),
+                    };
+                    let raw_markdown = ScriptMarkdownRebuilder::rebuild_segment_line(&draft);
+                    segments.push(ScriptSegment {
+                        id: record.id.clone(),
+                        index,
+                        section_title,
+                        speaker,
+                        raw_markdown,
+                        spoken_text,
+                        display_text: analysis.display_text,
+                        resolved_tts_text: analysis.spoken_text,
+                        directives: record.directives.clone(),
+                        content_fingerprint: fingerprint,
+                    });
+                }
+            }
         }
         ParsedScript {
             segments,
@@ -226,17 +298,32 @@ impl ScriptDocument {
     }
 
     pub fn to_markdown(&self) -> String {
-        let drafts: Vec<ScriptSegmentDraft> = self
-            .segments
-            .iter()
-            .map(|r| ScriptSegmentDraft {
-                section_title: r.section_title.clone(),
-                speaker: r.speaker.clone(),
-                spoken_text: r.spoken_text.clone(),
-                directives: r.directives.clone(),
-            })
-            .collect();
-        ScriptMarkdownRebuilder::rebuild(&drafts)
+        let mut lines: Vec<String> = Vec::new();
+        for block in &self.blocks {
+            match block {
+                ScriptBlock::Heading { title, .. } => {
+                    let t = title.trim();
+                    if !t.is_empty() {
+                        lines.push(format!("# {}", t));
+                    }
+                }
+                ScriptBlock::Segment(r) => {
+                    lines.push(ScriptMarkdownRebuilder::rebuild_segment_line(
+                        &ScriptSegmentDraft {
+                            section_title: None,
+                            speaker: r.speaker.clone(),
+                            spoken_text: r.spoken_text.clone(),
+                            directives: r.directives.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        if lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", lines.join("\n\n"))
+        }
     }
 
     pub fn from_markdown(
@@ -246,23 +333,38 @@ impl ScriptDocument {
         existing: Option<&ScriptDocument>,
     ) -> (Self, Vec<ScriptParseWarning>) {
         let parsed = ScriptParser::parse_effective(markdown, default_speaker, pronunciation);
+        let existing_segs: Vec<&ScriptSegmentRecord> = existing
+            .map(|d| d.segment_records())
+            .unwrap_or_default();
         let mut doc = ScriptDocument {
             schema_version: 1,
+            next_heading_seq: existing.map(|d| d.next_heading_seq).unwrap_or(1),
             next_segment_seq: existing.map(|d| d.next_segment_seq).unwrap_or(1),
-            segments: Vec::with_capacity(parsed.segments.len()),
+            blocks: Vec::new(),
         };
+        let mut last_section: Option<String> = None;
         for (idx, seg) in parsed.segments.into_iter().enumerate() {
-            let id = existing
-                .and_then(|d| d.segments.get(idx))
+            if let Some(ref sec) = seg.section_title {
+                if last_section.as_deref() != Some(sec.as_str()) {
+                    let hid = doc.allocate_heading_id();
+                    doc.blocks.push(ScriptBlock::Heading {
+                        id: hid,
+                        title: sec.clone(),
+                    });
+                    last_section = Some(sec.clone());
+                }
+            }
+            let id = existing_segs
+                .get(idx)
                 .map(|rec| rec.id.clone())
                 .unwrap_or_else(|| doc.allocate_segment_id());
-            doc.segments.push(ScriptSegmentRecord {
+            doc.blocks.push(ScriptBlock::Segment(ScriptSegmentRecord {
                 id,
-                section_title: seg.section_title,
+                section_title: None,
                 speaker: seg.speaker,
                 spoken_text: seg.spoken_text,
                 directives: seg.directives,
-            });
+            }));
         }
         (doc, parsed.warnings)
     }

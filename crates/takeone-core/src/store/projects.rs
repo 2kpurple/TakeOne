@@ -12,9 +12,9 @@ use crate::domain::{
     CoreError, CoreResult, ExportSegmentTimelineInput, MasteringConfig, ProjectConfig,
     ProjectManifest, ProjectPronunciationConfig, PronunciationAnalysis, PronunciationAutoRules,
     PronunciationConfig, PronunciationEntry, PronunciationNormalizer, PronunciationSpan,
-    QualityChecker, ScriptDocument, ScriptParseWarning, ScriptSegment, ScriptSegmentDraft,
-    ScriptSegmentRecord, SegmentDirectives, SegmentManifestEntry, SegmentSyncState,
-    StemExportMode, SubtitleExporter, TakeOneSettings, TakeRecord, TakeSource,
+    QualityChecker, ScriptBlock, ScriptDocument, ScriptParseWarning, ScriptSegment,
+    ScriptSegmentDraft, ScriptSegmentRecord, SegmentDirectives, SegmentManifestEntry,
+    SegmentSyncState, StemExportMode, SubtitleExporter, TakeOneSettings, TakeRecord, TakeSource,
     TextImportWriteMode, VoiceProfile, VoiceSource, DEFAULT_SPEAKER_NAME,
 };
 use crate::engine::{AlignRequest, AudioInferenceClient, TtsRequest, TtsVoiceMode};
@@ -76,6 +76,8 @@ pub struct WorkbenchSnapshot {
     pub project_directory: String,
     pub config: ProjectConfig,
     pub raw_script: String,
+    #[serde(default)]
+    pub blocks: Vec<ScriptBlock>,
     pub cards: Vec<SegmentCardDto>,
     pub parse_warnings: Vec<ScriptParseWarning>,
     pub unmapped_speakers: Vec<String>,
@@ -93,6 +95,21 @@ pub struct WorkbenchSnapshot {
 pub struct InsertSegmentResult {
     pub snapshot: WorkbenchSnapshot,
     pub inserted_segment_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BlockMoveDirection {
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeSegmentResult {
+    pub snapshot: WorkbenchSnapshot,
+    pub target_segment_id: String,
+    pub cursor_offset: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -525,6 +542,7 @@ impl ProjectStore {
             project_directory: project_dir.to_string_lossy().into_owned(),
             config,
             raw_script,
+            blocks: script_doc.blocks,
             cards,
             parse_warnings: parsed.warnings,
             unmapped_speakers,
@@ -636,19 +654,12 @@ impl ProjectOrchestrator {
             validate_speaker_name(&speaker)?
         };
         let mut doc = self.project_store.load_script_doc(project_dir)?;
-        let mut found = false;
-        for seg in &mut doc.segments {
-            if seg.id == segment_id {
-                found = true;
-                seg.speaker = resolved_speaker.clone();
-                seg.spoken_text = spoken_text.clone();
-                seg.directives = directives.clone();
-                break;
-            }
-        }
-        if !found {
+        let Some(seg) = doc.find_segment_mut(segment_id) else {
             return Err(CoreError::SegmentNotFound(segment_id.to_string()));
-        }
+        };
+        seg.speaker = resolved_speaker;
+        seg.spoken_text = spoken_text;
+        seg.directives = directives;
         self.project_store.save_script_doc(&doc, project_dir)?;
         self.project_store.load_snapshot(project_dir, pronunciation)
     }
@@ -667,15 +678,14 @@ impl ProjectOrchestrator {
             validate_speaker_name(&speaker)?
         };
         let mut doc = self.project_store.load_script_doc(project_dir)?;
-        let last_section = doc.segments.last().and_then(|s| s.section_title.clone());
         let id = doc.allocate_segment_id();
-        doc.segments.push(ScriptSegmentRecord {
+        doc.blocks.push(ScriptBlock::Segment(ScriptSegmentRecord {
             id,
-            section_title: last_section,
+            section_title: None,
             speaker: resolved_speaker,
             spoken_text,
             directives: SegmentDirectives::default(),
-        });
+        }));
         self.project_store.save_script_doc(&doc, project_dir)?;
         self.project_store.load_snapshot(project_dir, pronunciation)
     }
@@ -697,25 +707,65 @@ impl ProjectOrchestrator {
         };
         let mut doc = self.project_store.load_script_doc(project_dir)?;
         let idx = doc
-            .segments
+            .blocks
             .iter()
-            .position(|s| s.id == after_segment_id)
+            .position(|b| matches!(b, ScriptBlock::Segment(s) if s.id == after_segment_id))
             .ok_or_else(|| CoreError::SegmentNotFound(after_segment_id.to_string()))?;
 
         if let Some(updated) = updated_current_text {
-            doc.segments[idx].spoken_text = updated;
+            if let ScriptBlock::Segment(ref mut seg) = doc.blocks[idx] {
+                seg.spoken_text = updated;
+            }
         }
-        let inherited_section = doc.segments[idx].section_title.clone();
         let new_id = doc.allocate_segment_id();
-        doc.segments.insert(
+        doc.blocks.insert(
             idx + 1,
-            ScriptSegmentRecord {
+            ScriptBlock::Segment(ScriptSegmentRecord {
                 id: new_id.clone(),
-                section_title: inherited_section,
+                section_title: None,
                 speaker: resolved_speaker,
                 spoken_text: new_spoken_text,
                 directives: SegmentDirectives::default(),
-            },
+            }),
+        );
+        self.project_store.save_script_doc(&doc, project_dir)?;
+        let snapshot = self.project_store.load_snapshot(project_dir, pronunciation)?;
+        Ok(InsertSegmentResult {
+            snapshot,
+            inserted_segment_id: new_id,
+        })
+    }
+
+    pub fn insert_segment_after_block(
+        &self,
+        project_dir: &Path,
+        after_block_id: &str,
+        speaker: String,
+        spoken_text: String,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<InsertSegmentResult> {
+        let config = self.project_store.load_config(project_dir)?;
+        let resolved_speaker = if speaker.trim().is_empty() {
+            config.default_speaker.clone()
+        } else {
+            validate_speaker_name(&speaker)?
+        };
+        let mut doc = self.project_store.load_script_doc(project_dir)?;
+        let idx = doc
+            .blocks
+            .iter()
+            .position(|b| b.id() == after_block_id)
+            .ok_or_else(|| CoreError::SegmentNotFound(after_block_id.to_string()))?;
+        let new_id = doc.allocate_segment_id();
+        doc.blocks.insert(
+            idx + 1,
+            ScriptBlock::Segment(ScriptSegmentRecord {
+                id: new_id.clone(),
+                section_title: None,
+                speaker: resolved_speaker,
+                spoken_text,
+                directives: SegmentDirectives::default(),
+            }),
         );
         self.project_store.save_script_doc(&doc, project_dir)?;
         let snapshot = self.project_store.load_snapshot(project_dir, pronunciation)?;
@@ -733,9 +783,187 @@ impl ProjectOrchestrator {
     ) -> CoreResult<WorkbenchSnapshot> {
         let _config = self.project_store.load_config(project_dir)?;
         let mut doc = self.project_store.load_script_doc(project_dir)?;
-        doc.segments.retain(|seg| seg.id != segment_id);
+        doc.blocks
+            .retain(|b| !matches!(b, ScriptBlock::Segment(s) if s.id == segment_id));
         self.project_store.save_script_doc(&doc, project_dir)?;
         self.project_store.load_snapshot(project_dir, pronunciation)
+    }
+
+    pub fn add_heading(
+        &self,
+        project_dir: &Path,
+        title: String,
+        after_block_id: Option<&str>,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<InsertSegmentResult> {
+        let _config = self.project_store.load_config(project_dir)?;
+        let mut doc = self.project_store.load_script_doc(project_dir)?;
+        let hid = doc.allocate_heading_id();
+        let heading = ScriptBlock::Heading {
+            id: hid.clone(),
+            title: title.trim().to_string(),
+        };
+        match after_block_id {
+            Some(target) => {
+                if let Some(idx) = doc.blocks.iter().position(|b| b.id() == target) {
+                    doc.blocks.insert(idx + 1, heading);
+                } else {
+                    doc.blocks.push(heading);
+                }
+            }
+            None => doc.blocks.push(heading),
+        }
+        self.project_store.save_script_doc(&doc, project_dir)?;
+        let snapshot = self.project_store.load_snapshot(project_dir, pronunciation)?;
+        Ok(InsertSegmentResult {
+            snapshot,
+            inserted_segment_id: hid,
+        })
+    }
+
+    pub fn update_heading(
+        &self,
+        project_dir: &Path,
+        heading_id: &str,
+        title: String,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        let _config = self.project_store.load_config(project_dir)?;
+        let mut doc = self.project_store.load_script_doc(project_dir)?;
+        let mut found = false;
+        for b in &mut doc.blocks {
+            if let ScriptBlock::Heading { id, title: t } = b {
+                if id == heading_id {
+                    *t = title.trim().to_string();
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return Err(CoreError::SegmentNotFound(heading_id.to_string()));
+        }
+        self.project_store.save_script_doc(&doc, project_dir)?;
+        self.project_store.load_snapshot(project_dir, pronunciation)
+    }
+
+    pub fn delete_heading(
+        &self,
+        project_dir: &Path,
+        heading_id: &str,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        let _config = self.project_store.load_config(project_dir)?;
+        let mut doc = self.project_store.load_script_doc(project_dir)?;
+        doc.blocks
+            .retain(|b| !matches!(b, ScriptBlock::Heading { id, .. } if id == heading_id));
+        self.project_store.save_script_doc(&doc, project_dir)?;
+        self.project_store.load_snapshot(project_dir, pronunciation)
+    }
+
+    pub fn move_block(
+        &self,
+        project_dir: &Path,
+        block_id: &str,
+        direction: BlockMoveDirection,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<WorkbenchSnapshot> {
+        let _config = self.project_store.load_config(project_dir)?;
+        let mut doc = self.project_store.load_script_doc(project_dir)?;
+        let idx = doc
+            .blocks
+            .iter()
+            .position(|b| b.id() == block_id)
+            .ok_or_else(|| CoreError::SegmentNotFound(block_id.to_string()))?;
+        match direction {
+            BlockMoveDirection::Up => {
+                if idx > 0 {
+                    doc.blocks.swap(idx, idx - 1);
+                }
+            }
+            BlockMoveDirection::Down => {
+                if idx + 1 < doc.blocks.len() {
+                    doc.blocks.swap(idx, idx + 1);
+                }
+            }
+        }
+        self.project_store.save_script_doc(&doc, project_dir)?;
+        self.project_store.load_snapshot(project_dir, pronunciation)
+    }
+
+    pub fn merge_segment_with_previous(
+        &self,
+        project_dir: &Path,
+        segment_id: &str,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<MergeSegmentResult> {
+        let _config = self.project_store.load_config(project_dir)?;
+        let mut doc = self.project_store.load_script_doc(project_dir)?;
+        let idx = doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b, ScriptBlock::Segment(s) if s.id == segment_id))
+            .ok_or_else(|| CoreError::SegmentNotFound(segment_id.to_string()))?;
+        if idx == 0 {
+            return Err(CoreError::Validation {
+                field: "segmentId".into(),
+                detail: "第一段无法向上合并".into(),
+            });
+        }
+        let cur_text = match &doc.blocks[idx] {
+            ScriptBlock::Segment(s) => s.spoken_text.clone(),
+            _ => unreachable!(),
+        };
+        let (target_id, cursor_offset) = match &mut doc.blocks[idx - 1] {
+            ScriptBlock::Segment(prev) => {
+                let offset = prev.spoken_text.chars().count();
+                if !cur_text.is_empty() {
+                    prev.spoken_text.push_str(&cur_text);
+                }
+                (prev.id.clone(), offset)
+            }
+            ScriptBlock::Heading { .. } => {
+                return Err(CoreError::Validation {
+                    field: "segmentId".into(),
+                    detail: "上一块为章节标题，无法合并".into(),
+                });
+            }
+        };
+        doc.blocks.remove(idx);
+        self.project_store.save_script_doc(&doc, project_dir)?;
+        let snapshot = self.project_store.load_snapshot(project_dir, pronunciation)?;
+        Ok(MergeSegmentResult {
+            snapshot,
+            target_segment_id: target_id,
+            cursor_offset,
+        })
+    }
+
+    pub fn convert_segment_to_heading(
+        &self,
+        project_dir: &Path,
+        segment_id: &str,
+        title: String,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<InsertSegmentResult> {
+        let _config = self.project_store.load_config(project_dir)?;
+        let mut doc = self.project_store.load_script_doc(project_dir)?;
+        let idx = doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b, ScriptBlock::Segment(s) if s.id == segment_id))
+            .ok_or_else(|| CoreError::SegmentNotFound(segment_id.to_string()))?;
+        let hid = doc.allocate_heading_id();
+        doc.blocks[idx] = ScriptBlock::Heading {
+            id: hid.clone(),
+            title: title.trim().to_string(),
+        };
+        self.project_store.save_script_doc(&doc, project_dir)?;
+        let snapshot = self.project_store.load_snapshot(project_dir, pronunciation)?;
+        Ok(InsertSegmentResult {
+            snapshot,
+            inserted_segment_id: hid,
+        })
     }
 
     pub fn apply_inline_override(
@@ -784,32 +1012,23 @@ impl ProjectOrchestrator {
             let config = self.project_store.load_config(project_dir)?;
             let effective_pron = global_pronunciation.resolve_with_project(&config.pronunciation);
             let mut doc = self.project_store.load_script_doc(project_dir)?;
-            let mut found = false;
-            for seg in &mut doc.segments {
-                if seg.id == segment_id {
-                    found = true;
-                    let analysis = PronunciationNormalizer::analyze_effective(
-                        &seg.spoken_text,
-                        &effective_pron,
-                    );
-                    let updated_text = PronunciationNormalizer::applying_inline_override_range(
-                        &seg.spoken_text,
-                        &analysis,
-                        display_char_start,
-                        display_char_end,
-                        new_spoken,
-                    )
-                    .ok_or_else(|| CoreError::Validation {
-                        field: "selection".into(),
-                        detail: "选区范围或读法无效".into(),
-                    })?;
-                    seg.spoken_text = updated_text;
-                    break;
-                }
-            }
-            if !found {
+            let Some(seg) = doc.find_segment_mut(segment_id) else {
                 return Err(CoreError::SegmentNotFound(segment_id.to_string()));
-            }
+            };
+            let analysis =
+                PronunciationNormalizer::analyze_effective(&seg.spoken_text, &effective_pron);
+            let updated_text = PronunciationNormalizer::applying_inline_override_range(
+                &seg.spoken_text,
+                &analysis,
+                display_char_start,
+                display_char_end,
+                new_spoken,
+            )
+            .ok_or_else(|| CoreError::Validation {
+                field: "selection".into(),
+                detail: "选区范围或读法无效".into(),
+            })?;
+            seg.spoken_text = updated_text;
             self.project_store.save_script_doc(&doc, project_dir)?;
         }
         self.project_store
@@ -1089,7 +1308,7 @@ impl ProjectOrchestrator {
             let mut doc = self.project_store.load_script_doc(project_dir)?;
 
             if config.cast.contains_key(&clean_new)
-                || doc.segments.iter().any(|s| s.speaker == clean_new)
+                || doc.segment_records().iter().any(|s| s.speaker == clean_new)
             {
                 return Err(CoreError::Validation {
                     field: "newSpeaker".into(),
@@ -1099,7 +1318,7 @@ impl ProjectOrchestrator {
 
             let exists = config.cast.contains_key(clean_old)
                 || config.default_speaker == clean_old
-                || doc.segments.iter().any(|s| s.speaker == clean_old);
+                || doc.segment_records().iter().any(|s| s.speaker == clean_old);
             if !exists {
                 return Err(CoreError::Validation {
                     field: "oldSpeaker".into(),
@@ -1115,10 +1334,12 @@ impl ProjectOrchestrator {
             }
 
             let mut script_changed = false;
-            for seg in &mut doc.segments {
-                if seg.speaker == clean_old {
-                    seg.speaker = clean_new.clone();
-                    script_changed = true;
+            for block in &mut doc.blocks {
+                if let ScriptBlock::Segment(seg) = block {
+                    if seg.speaker == clean_old {
+                        seg.speaker = clean_new.clone();
+                        script_changed = true;
+                    }
                 }
             }
             if script_changed {
@@ -1159,7 +1380,7 @@ impl ProjectOrchestrator {
                 });
             }
             let doc = self.project_store.load_script_doc(project_dir)?;
-            if doc.segments.iter().any(|s| s.speaker == clean_speaker) {
+            if doc.segment_records().iter().any(|s| s.speaker == clean_speaker) {
                 return Err(CoreError::Validation {
                     field: "speaker".into(),
                     detail: format!("角色 @{} 仍在剧本中使用，无法删除", clean_speaker),
@@ -1211,6 +1432,15 @@ impl ProjectOrchestrator {
                         .and_then(|vs| vs.into_iter().next().map(|v| v.id))
                 });
 
+            let mut last_section: Option<String> = doc
+                .blocks
+                .iter()
+                .rev()
+                .find_map(|b| match b {
+                    ScriptBlock::Heading { title, .. } => Some(title.clone()),
+                    _ => None,
+                });
+
             for draft in segments {
                 let raw_speaker = draft.speaker.trim();
                 let mapped_name = speaker_mappings
@@ -1241,17 +1471,28 @@ impl ProjectOrchestrator {
                     }
                 }
 
+                if let Some(sec) = draft.section_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if last_section.as_deref() != Some(sec) {
+                        let hid = doc.allocate_heading_id();
+                        doc.blocks.push(ScriptBlock::Heading {
+                            id: hid,
+                            title: sec.to_string(),
+                        });
+                        last_section = Some(sec.to_string());
+                    }
+                }
+
                 let id = doc.allocate_segment_id();
-                doc.segments.push(ScriptSegmentRecord {
+                doc.blocks.push(ScriptBlock::Segment(ScriptSegmentRecord {
                     id,
-                    section_title: draft.section_title,
+                    section_title: None,
                     speaker,
                     spoken_text,
                     directives: draft.directives,
-                });
+                }));
             }
 
-            if doc.segments.is_empty() {
+            if doc.segment_records().is_empty() {
                 return Err(CoreError::Validation {
                     field: "segments".into(),
                     detail: "导入文本中不包含有效台词".into(),

@@ -21,8 +21,8 @@ use takeone_core::domain::{
 };
 use takeone_core::engine::{AsrRequest, AudioInferenceClient, EngineLaunchConfig, LocalAudioEngine};
 use takeone_core::store::{
-    AudioImportInspection, ClonedVoiceOptions, EnqueueRenderResult, ExportResult,
-    InsertSegmentResult, ModelFamilySpec,
+    AudioImportInspection, BlockMoveDirection, ClonedVoiceOptions, EnqueueRenderResult, ExportResult,
+    InsertSegmentResult, MergeSegmentResult, ModelFamilySpec,
     ModelInventoryEntry, ModelStore, MutationScope, ProjectOrchestrator, ProjectRenderQueueState,
     ProjectStore, ProjectSummary, PromotePronunciationResult, RenderEnqueueMode,
     RenderQueueCoordinator, TakeOnePaths, VoiceAuditionResult, VoiceBankStore,
@@ -540,6 +540,158 @@ async fn delete_segment(
             ProjectOrchestrator::new(paths).delete_segment(
                 &dir,
                 &segment_id,
+                &settings.pronunciation,
+            )
+        })
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn insert_segment_after_block(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    after_block_id: String,
+    speaker: String,
+    spoken_text: String,
+) -> Result<InsertSegmentResult, String> {
+    let (paths, settings, dir, canonical_id) = resolve_project_context(&state, &project_id).await?;
+    state
+        .render_queue
+        .run_guarded(&canonical_id, MutationScope::ProjectStructural, move || {
+            ProjectOrchestrator::new(paths).insert_segment_after_block(
+                &dir,
+                &after_block_id,
+                speaker,
+                spoken_text,
+                &settings.pronunciation,
+            )
+        })
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn add_heading(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    title: String,
+    after_block_id: Option<String>,
+) -> Result<InsertSegmentResult, String> {
+    let (paths, settings, dir, canonical_id) = resolve_project_context(&state, &project_id).await?;
+    state
+        .render_queue
+        .run_guarded(&canonical_id, MutationScope::ProjectStructural, move || {
+            ProjectOrchestrator::new(paths).add_heading(
+                &dir,
+                title,
+                after_block_id.as_deref(),
+                &settings.pronunciation,
+            )
+        })
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn update_heading(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    heading_id: String,
+    title: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let (paths, settings, dir, canonical_id) = resolve_project_context(&state, &project_id).await?;
+    state
+        .render_queue
+        .run_guarded(&canonical_id, MutationScope::ProjectStructural, move || {
+            ProjectOrchestrator::new(paths).update_heading(
+                &dir,
+                &heading_id,
+                title,
+                &settings.pronunciation,
+            )
+        })
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn delete_heading(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    heading_id: String,
+) -> Result<WorkbenchSnapshot, String> {
+    let (paths, settings, dir, canonical_id) = resolve_project_context(&state, &project_id).await?;
+    state
+        .render_queue
+        .run_guarded(&canonical_id, MutationScope::ProjectStructural, move || {
+            ProjectOrchestrator::new(paths).delete_heading(
+                &dir,
+                &heading_id,
+                &settings.pronunciation,
+            )
+        })
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn move_block(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    block_id: String,
+    direction: BlockMoveDirection,
+) -> Result<WorkbenchSnapshot, String> {
+    let (paths, settings, dir, canonical_id) = resolve_project_context(&state, &project_id).await?;
+    state
+        .render_queue
+        .run_guarded(&canonical_id, MutationScope::ProjectStructural, move || {
+            ProjectOrchestrator::new(paths).move_block(
+                &dir,
+                &block_id,
+                direction,
+                &settings.pronunciation,
+            )
+        })
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn merge_segment_with_previous(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    segment_id: String,
+) -> Result<MergeSegmentResult, String> {
+    let (paths, settings, dir, canonical_id) = resolve_project_context(&state, &project_id).await?;
+    state
+        .render_queue
+        .run_guarded(&canonical_id, MutationScope::ProjectStructural, move || {
+            ProjectOrchestrator::new(paths).merge_segment_with_previous(
+                &dir,
+                &segment_id,
+                &settings.pronunciation,
+            )
+        })
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn convert_segment_to_heading(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    segment_id: String,
+    title: String,
+) -> Result<InsertSegmentResult, String> {
+    let (paths, settings, dir, canonical_id) = resolve_project_context(&state, &project_id).await?;
+    state
+        .render_queue
+        .run_guarded(&canonical_id, MutationScope::ProjectStructural, move || {
+            ProjectOrchestrator::new(paths).convert_segment_to_heading(
+                &dir,
+                &segment_id,
+                title,
                 &settings.pronunciation,
             )
         })
@@ -1434,7 +1586,14 @@ pub fn run() {
             update_segment,
             add_segment,
             insert_or_split_segment,
+            insert_segment_after_block,
             delete_segment,
+            add_heading,
+            update_heading,
+            delete_heading,
+            move_block,
+            merge_segment_with_previous,
+            convert_segment_to_heading,
             upsert_cast_assignment,
             rename_speaker,
             delete_speaker,
