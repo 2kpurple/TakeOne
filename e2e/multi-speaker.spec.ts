@@ -25,15 +25,19 @@ test.describe("Multi-speaker voiceover control", () => {
     await expect(page.getByTestId("inspector-emotion-input")).toHaveCount(0);
     await expect(page.getByTestId("inspector-emotion-cloned-note")).toContainText("克隆音色不支持情绪提示词");
 
-    await page.getByTestId("cast-manager-btn").click();
+    await page.getByTestId("inspector-open-cast-btn").click();
     const modal = page.getByTestId("cast-manager-modal");
     await expect(modal).toBeVisible();
     await expect(page.getByTestId("cast-row-主持人")).toBeVisible();
     await expect(page.getByTestId("cast-row-嘉宾")).toBeVisible();
+    await expect(page.getByTestId("cast-drawer-主持人")).toBeVisible();
     await expect(page.getByTestId("cast-row-instruct-主持人")).toHaveCount(0);
-    await expect(page.getByTestId("cast-row-instruct-嘉宾")).toBeVisible();
     await expect(page.getByTestId("cast-row-delete-主持人")).toBeDisabled();
     await expect(page.getByTestId("cast-row-delete-嘉宾")).toBeDisabled();
+
+    await page.getByTestId("cast-row-tune-嘉宾").click();
+    await expect(page.getByTestId("cast-drawer-嘉宾")).toBeVisible();
+    await expect(page.getByTestId("cast-row-instruct-嘉宾")).toBeVisible();
 
     await page.getByTestId("cast-row-voice-嘉宾").selectOption("narrator-warm");
     await expect(page.getByTestId("cast-row-instruct-嘉宾")).toHaveCount(0);
