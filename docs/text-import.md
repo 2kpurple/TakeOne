@@ -24,7 +24,7 @@
   - `schema_version: u32`（当前为 `1`）
   - `segments: Vec<ScriptSegmentRecord>`
 - `ScriptSegmentRecord`：
-  - `id: String`（稳定段落 ID，如 `seg-001` 或 UUID，确保重排/局部增删时已有 `takes/` 与 `manifest.json` 不易错位）
+  - `id: String`（唯一且不复用的稳定段落 ID，如 `seg-<8位hex>`；仅新建或覆盖导入时生成，追加导入与局部增删不重算已有段落 ID，防止 `takes/` 与 `manifest.json` 音频错位）
   - `section_title: Option<String>`
   - `speaker: String`
   - `spoken_text: String`（允许保留行内 `[原文|读法]` 发音覆写，由 `PronunciationNormalizer` 解析）
@@ -105,7 +105,7 @@
 
 ## 五、实施顺序与验证计划
 
-1. **`script.json` 真源替换（`crates/takeone-core` + `src-tauri` + `src/`）**：在 `ProjectStore` 与 `ProjectOrchestrator` 中将读写真源直接替换为 `script.json`（不保留旧 `script.md` 兼容层），更新文件监听列表（`script.json`、`project.json`、`manifest.json`），通过 `cargo test --offline --target-dir ./tmp/cargo-target -p takeone-core`。
+1. **`script.json` 真源替换（`crates/takeone-core` + `src-tauri` + `src/`）**：将 `ProjectStore` 与 `ProjectOrchestrator` 全链路（含 `import_media`、单句增删改、重命名角色、发音覆写）的读写真源直接替换为 `script.json`，更新文件监听列表（`script.json`、`project.json`、`manifest.json`）。同步保留工作台顶栏双视图切换，右侧文本视图作为纯文本剧本编辑器，从 `script.json` 生成可读剧本并在保存时解析写回 `script.json`。通过 `cargo test --offline --target-dir ./tmp/cargo-target -p takeone-core`。
 2. **文本与字幕确定性导入器（`crates/takeone-core`）**：实现 `.txt` / `.md` / `.srt` / `.vtt` / `.ass` 解析、Markdown 清洗、防误判阈值、角色名清洗与三种分段策略，覆盖单元测试。
-3. **全局 AI 模块与 Tauri 接口（`crates/takeone-core` + `src-tauri`）**：实现 `ai/mod.rs` 全局客户端、`TakeOneSettings.ai`、长文分批 AI 解析与 Tauri Commands，通过 `cargo check --offline --target-dir ./tmp/cargo-target`。
-4. **前端界面与 E2E（`src/` + `e2e/`）**：在 `SettingsModal.tsx` 增加全局「AI 服务」配置；新建文本导入弹窗并接入新建项目与工作台工具栏，支持文件拖放、分段切换、AI 解析、Prompt 复制、角色映射与预览确认。通过 `./node_modules/.bin/tsc --noEmit`、`./node_modules/.bin/vite build --config vite.config.mjs --configLoader native --outDir ./tmp/dist` 与 Playwright E2E 验证。
+3. **全局 AI 模块与 Tauri 接口（`crates/takeone-core` + `src-tauri`）**：实现 `ai/mod.rs` 全局客户端、`TakeOneSettings.ai`（确保日志与报错不输出 `api_key`）、长文分批 AI 解析与 Tauri Commands，通过 `cargo check --offline --target-dir ./tmp/cargo-target`。
+4. **前端界面、Mock 同步与 E2E（`src/` + `e2e/`）**：在 `SettingsModal.tsx` 增加全局「AI 服务」配置（密钥掩码输入）；新建文本导入弹窗并接入新建项目与工作台工具栏，使用 Tauri `onDragDropEvent` 监听文件拖放；同步更新 `src/api/backend.ts` 内存 Mock 以支持 Playwright E2E。通过 `./node_modules/.bin/tsc --noEmit`、`./node_modules/.bin/vite build --config vite.config.mjs --configLoader native --outDir ./tmp/dist` 与 Playwright E2E 验证。
