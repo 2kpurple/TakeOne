@@ -391,6 +391,23 @@ impl ModelFamilyParams {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiProviderSettings {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+impl AiProviderSettings {
+    pub fn is_configured(&self) -> bool {
+        !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TakeOneSettings {
@@ -404,6 +421,8 @@ pub struct TakeOneSettings {
     pub pronunciation: PronunciationConfig,
     #[serde(default)]
     pub model_params: BTreeMap<String, ModelFamilyParams>,
+    #[serde(default)]
+    pub ai: AiProviderSettings,
     #[serde(default)]
     pub theme_accent: Option<String>,
     #[serde(default)]
@@ -427,6 +446,7 @@ impl Default for TakeOneSettings {
             download_mirror: ModelDownloadMirror::Modelscope,
             pronunciation: PronunciationConfig::default(),
             model_params: BTreeMap::new(),
+            ai: AiProviderSettings::default(),
             theme_accent: Some("bear".to_string()),
             appearance: Some("light".to_string()),
         }

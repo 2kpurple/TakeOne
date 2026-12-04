@@ -1,16 +1,23 @@
 use base64::Engine as _;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Mutex, RwLock};
 
+use takeone_core::ai::{
+    ai_format_import_text as core_ai_format_import_text,
+    build_ai_import_prompt as core_build_ai_import_prompt, AiChatClient,
+};
 use takeone_core::domain::{
-    CustomVoiceId, EngineStatus, MasteringConfig, ModelDownloadMirror, ModelFamilyParams,
-    PronunciationAnalysis, PronunciationAutoRules, PronunciationEntry, PronunciationNormalizer,
-    PronunciationSpan, SegmentDirectives, StemExportMode, TakeOneSettings, VoiceProfile,
+    parse_import_text, read_import_text_file, AiProviderSettings, CustomVoiceId, EngineStatus,
+    MasteringConfig, ModelDownloadMirror, ModelFamilyParams, PronunciationAnalysis,
+    PronunciationAutoRules, PronunciationEntry, PronunciationNormalizer, PronunciationSpan,
+    ScriptSegmentDraft, SegmentDirectives, SplitStrategy, StemExportMode, TakeOneSettings,
+    TextImportPreview, TextImportWriteMode, VoiceProfile, DEFAULT_SPEAKER_NAME,
 };
 use takeone_core::engine::{AsrRequest, AudioInferenceClient, EngineLaunchConfig, LocalAudioEngine};
 use takeone_core::store::{
@@ -266,6 +273,180 @@ async fn save_raw_script(
         })
         .await
         .map_err(map_err)
+}
+
+async fn resolve_import_input(
+    raw_text: Option<String>,
+    file_path: Option<String>,
+) -> Result<(String, Option<String>), String> {
+    if let Some(path) = file_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return read_import_text_file(Path::new(&path)).map_err(map_err);
+    }
+    let text = raw_text.unwrap_or_default();
+    if text.trim().is_empty() {
+        return Err("请粘贴文本或选择要导入的文件".into());
+    }
+    Ok((text, None))
+}
+
+async fn resolve_project_speakers(
+    state: &State<'_, AppRuntime>,
+    project_id: Option<&str>,
+) -> Result<(String, Vec<String>), String> {
+    let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((
+            DEFAULT_SPEAKER_NAME.to_string(),
+            vec![DEFAULT_SPEAKER_NAME.to_string()],
+        ));
+    };
+    let (paths, _, dir, _) = resolve_project_context(state, pid).await?;
+    let config = ProjectStore::new(paths).load_config(&dir).map_err(map_err)?;
+    let mut speakers: Vec<String> = config.cast.keys().cloned().collect();
+    if !speakers.iter().any(|s| s == &config.default_speaker) {
+        speakers.insert(0, config.default_speaker.clone());
+    }
+    Ok((config.default_speaker, speakers))
+}
+
+#[tauri::command]
+async fn test_ai_connection(settings: AiProviderSettings) -> Result<String, String> {
+    let client = AiChatClient::new(settings).map_err(map_err)?;
+    client.test_connection().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn update_ai_settings(
+    state: State<'_, AppRuntime>,
+    ai: AiProviderSettings,
+) -> Result<TakeOneSettings, String> {
+    let paths = state.paths.read().await.clone();
+    let mut settings = TakeOnePaths::load_settings(&paths.settings_file);
+    settings.ai = AiProviderSettings {
+        base_url: ai.base_url.trim().to_string(),
+        api_key: ai.api_key.trim().to_string(),
+        model: ai.model.trim().to_string(),
+    };
+    TakeOnePaths::save_settings(&settings, &paths.settings_file).map_err(map_err)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn preview_text_import(
+    state: State<'_, AppRuntime>,
+    project_id: Option<String>,
+    raw_text: Option<String>,
+    file_path: Option<String>,
+    split_strategy: Option<SplitStrategy>,
+) -> Result<TextImportPreview, String> {
+    let (text, ext) = resolve_import_input(raw_text, file_path).await?;
+    let (default_speaker, existing_speakers) =
+        resolve_project_speakers(&state, project_id.as_deref()).await?;
+    parse_import_text(
+        &text,
+        ext.as_deref(),
+        &default_speaker,
+        &existing_speakers,
+        split_strategy.unwrap_or_default(),
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
+async fn ai_format_import_text(
+    state: State<'_, AppRuntime>,
+    project_id: Option<String>,
+    raw_text: Option<String>,
+    file_path: Option<String>,
+    split_strategy: Option<SplitStrategy>,
+) -> Result<TextImportPreview, String> {
+    let paths = state.paths.read().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let client = AiChatClient::new(settings.ai).map_err(map_err)?;
+    let (text, _) = resolve_import_input(raw_text, file_path).await?;
+    let (default_speaker, existing_speakers) =
+        resolve_project_speakers(&state, project_id.as_deref()).await?;
+    core_ai_format_import_text(
+        &client,
+        &text,
+        &default_speaker,
+        &existing_speakers,
+        split_strategy.unwrap_or_default(),
+    )
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+async fn apply_text_import(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    segments: Vec<ScriptSegmentDraft>,
+    speaker_mappings: HashMap<String, String>,
+    write_mode: TextImportWriteMode,
+) -> Result<WorkbenchSnapshot, String> {
+    let (paths, settings, dir, canonical_id) = resolve_project_context(&state, &project_id).await?;
+    state
+        .render_queue
+        .run_guarded(&canonical_id, MutationScope::ProjectStructural, move || {
+            ProjectOrchestrator::new(paths).apply_text_import(
+                &dir,
+                segments,
+                speaker_mappings,
+                write_mode,
+                &settings.pronunciation,
+            )
+        })
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn create_project_from_import(
+    app: AppHandle,
+    state: State<'_, AppRuntime>,
+    name: String,
+    default_voice_id: String,
+    segments: Vec<ScriptSegmentDraft>,
+    speaker_mappings: HashMap<String, String>,
+    external_directory: Option<String>,
+) -> Result<WorkbenchSnapshot, String> {
+    let paths = state.paths.read().await.clone();
+    let settings = TakeOnePaths::load_settings(&paths.settings_file);
+    let store = ProjectStore::new(paths.clone());
+    let ext = external_directory
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let (cfg, dir) = store
+        .create_project(&name, &default_voice_id, None, ext.as_deref())
+        .map_err(map_err)?;
+    let snap = ProjectOrchestrator::new(paths)
+        .apply_text_import(
+            &dir,
+            segments,
+            speaker_mappings,
+            TextImportWriteMode::Replace,
+            &settings.pronunciation,
+        )
+        .map_err(map_err)?;
+    state
+        .watcher
+        .ensure_watching(&app, &state.render_queue, &cfg.id, &dir)
+        .await;
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn build_ai_import_prompt(
+    state: State<'_, AppRuntime>,
+    project_id: Option<String>,
+) -> Result<String, String> {
+    let (default_speaker, existing_speakers) =
+        resolve_project_speakers(&state, project_id.as_deref()).await?;
+    Ok(core_build_ai_import_prompt(
+        &existing_speakers,
+        &default_speaker,
+    ))
 }
 
 #[tauri::command]
@@ -1216,6 +1397,13 @@ pub fn run() {
             mount_external_project,
             unmount_external_project,
             save_raw_script,
+            test_ai_connection,
+            update_ai_settings,
+            preview_text_import,
+            ai_format_import_text,
+            apply_text_import,
+            create_project_from_import,
+            build_ai_import_prompt,
             update_segment,
             add_segment,
             delete_segment,
