@@ -90,6 +90,13 @@ pub struct WorkbenchSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InsertSegmentResult {
+    pub snapshot: WorkbenchSnapshot,
+    pub inserted_segment_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportResult {
     pub master_wav_path: String,
     pub srt_path: String,
@@ -671,6 +678,51 @@ impl ProjectOrchestrator {
         });
         self.project_store.save_script_doc(&doc, project_dir)?;
         self.project_store.load_snapshot(project_dir, pronunciation)
+    }
+
+    pub fn insert_or_split_segment(
+        &self,
+        project_dir: &Path,
+        after_segment_id: &str,
+        updated_current_text: Option<String>,
+        speaker: String,
+        new_spoken_text: String,
+        pronunciation: &PronunciationConfig,
+    ) -> CoreResult<InsertSegmentResult> {
+        let config = self.project_store.load_config(project_dir)?;
+        let resolved_speaker = if speaker.trim().is_empty() {
+            config.default_speaker.clone()
+        } else {
+            validate_speaker_name(&speaker)?
+        };
+        let mut doc = self.project_store.load_script_doc(project_dir)?;
+        let idx = doc
+            .segments
+            .iter()
+            .position(|s| s.id == after_segment_id)
+            .ok_or_else(|| CoreError::SegmentNotFound(after_segment_id.to_string()))?;
+
+        if let Some(updated) = updated_current_text {
+            doc.segments[idx].spoken_text = updated;
+        }
+        let inherited_section = doc.segments[idx].section_title.clone();
+        let new_id = doc.allocate_segment_id();
+        doc.segments.insert(
+            idx + 1,
+            ScriptSegmentRecord {
+                id: new_id.clone(),
+                section_title: inherited_section,
+                speaker: resolved_speaker,
+                spoken_text: new_spoken_text,
+                directives: SegmentDirectives::default(),
+            },
+        );
+        self.project_store.save_script_doc(&doc, project_dir)?;
+        let snapshot = self.project_store.load_snapshot(project_dir, pronunciation)?;
+        Ok(InsertSegmentResult {
+            snapshot,
+            inserted_segment_id: new_id,
+        })
     }
 
     pub fn delete_segment(
@@ -3158,5 +3210,40 @@ mod tests {
         assert_eq!(appended.cards[2].id, "seg-003");
         assert_eq!(appended.cards[2].speaker, "王五");
         assert_eq!(appended.config.cast["王五"].voice_id, serena.id);
+    }
+
+    #[test]
+    fn insert_or_split_segment_preserves_ids_and_inserts_in_place() {
+        let dir = tempdir().unwrap();
+        let paths = TakeOnePaths::isolated(dir.path());
+        paths.ensure_directories().unwrap();
+        let voice_store = VoiceBankStore::new(paths.clone());
+        let serena = voice_store
+            .add_preset("serena".into(), "Serena".into(), CustomVoiceId::Serena, None)
+            .unwrap();
+        let store = ProjectStore::new(paths.clone());
+        let (_, proj_dir) = store
+            .create_project("拆段测试", &serena.id, Some("[@旁白] 第一句。\n\n[@旁白] 第三句。\n"), None)
+            .unwrap();
+        let orch = ProjectOrchestrator::new(paths);
+        let pron = PronunciationConfig::default();
+
+        let split = orch
+            .insert_or_split_segment(
+                &proj_dir,
+                "seg-001",
+                Some("第一句前半，".into()),
+                "旁白".into(),
+                "第一句后半。".into(),
+                &pron,
+            )
+            .unwrap();
+        assert_eq!(split.inserted_segment_id, "seg-003");
+        assert_eq!(split.snapshot.cards.len(), 3);
+        assert_eq!(split.snapshot.cards[0].id, "seg-001");
+        assert_eq!(split.snapshot.cards[0].spoken_text, "第一句前半，");
+        assert_eq!(split.snapshot.cards[1].id, "seg-003");
+        assert_eq!(split.snapshot.cards[1].spoken_text, "第一句后半。");
+        assert_eq!(split.snapshot.cards[2].id, "seg-002");
     }
 }

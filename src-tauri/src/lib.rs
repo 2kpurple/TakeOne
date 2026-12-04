@@ -21,7 +21,8 @@ use takeone_core::domain::{
 };
 use takeone_core::engine::{AsrRequest, AudioInferenceClient, EngineLaunchConfig, LocalAudioEngine};
 use takeone_core::store::{
-    AudioImportInspection, ClonedVoiceOptions, EnqueueRenderResult, ExportResult, ModelFamilySpec,
+    AudioImportInspection, ClonedVoiceOptions, EnqueueRenderResult, ExportResult,
+    InsertSegmentResult, ModelFamilySpec,
     ModelInventoryEntry, ModelStore, MutationScope, ProjectOrchestrator, ProjectRenderQueueState,
     ProjectStore, ProjectSummary, PromotePronunciationResult, RenderEnqueueMode,
     RenderQueueCoordinator, TakeOnePaths, VoiceAuditionResult, VoiceBankStore,
@@ -493,6 +494,32 @@ async fn add_segment(
                 &dir,
                 speaker,
                 spoken_text,
+                &settings.pronunciation,
+            )
+        })
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn insert_or_split_segment(
+    state: State<'_, AppRuntime>,
+    project_id: String,
+    after_segment_id: String,
+    updated_current_text: Option<String>,
+    speaker: String,
+    new_spoken_text: String,
+) -> Result<InsertSegmentResult, String> {
+    let (paths, settings, dir, canonical_id) = resolve_project_context(&state, &project_id).await?;
+    state
+        .render_queue
+        .run_guarded(&canonical_id, MutationScope::ProjectStructural, move || {
+            ProjectOrchestrator::new(paths).insert_or_split_segment(
+                &dir,
+                &after_segment_id,
+                updated_current_text,
+                speaker,
+                new_spoken_text,
                 &settings.pronunciation,
             )
         })
@@ -1406,6 +1433,7 @@ pub fn run() {
             build_ai_import_prompt,
             update_segment,
             add_segment,
+            insert_or_split_segment,
             delete_segment,
             upsert_cast_assignment,
             rename_speaker,
