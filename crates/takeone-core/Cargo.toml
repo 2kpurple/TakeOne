@@ -2,6 +2,7 @@
 name = "takeone-core"
 version = "0.2.0"
 edition = "2021"
+license = "Apache-2.0"
 description = "Cross-platform Rust core domain, engine coordinator, audio DSP, and store for TakeOne"
 
 [dependencies]
