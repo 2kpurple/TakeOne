@@ -13,6 +13,9 @@ playwright-report/
 # Local audio.cpp runtime binaries & models
 .engine/
 
+# Local agent configuration & skills
+.agents/
+
 # OS metadata
 .DS_Store
 Thumbs.db
